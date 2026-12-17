@@ -121,6 +121,19 @@ enum PulseSetup {
         return run(runner, ["run", resources.appendingPathComponent("install-statusline.js").path, "--remove"], env: [:])
     }
 
+    // MARK: The row above Claude Code's message box
+
+    static func chatRowInstalled() -> Bool {
+        FileManager.default.fileExists(atPath: claudeDir.appendingPathComponent("skills/pulse-chat-row/.claude-plugin/plugin.json").path)
+    }
+
+    /// No argument installs; --update only refreshes one that is there.
+    static func chatRow(_ args: String...) -> (ok: Bool, output: String) {
+        run(bundledRunner, ["run", resources.appendingPathComponent("install-row.js").path] + args, env: [
+            "PULSE_ROW_SRC": resources.appendingPathComponent("chat-row").path,
+        ])
+    }
+
     // MARK: Claude Code's own auto-compact point
 
     /// Moves the size at which Claude Code compacts a conversation by itself,
@@ -541,6 +554,37 @@ extension AppDelegate {
         // The menu reads this from the last scan, so take a new one now
         // rather than show the old choice ticked for the next minute.
         limits.refresh { [weak self] in self?.limitsDone() }
+    }
+
+    @objc func toggleChatRow(_ sender: NSMenuItem) {
+        let adding = !PulseSetup.chatRowInstalled()
+        if adding {
+            let c = NSAlert()
+            c.messageText = "Show a row above Claude Code’s message box?"
+            c.informativeText = "It shows how big the chat is, how long it stays cheap to continue, and how much of "
+                + "your 5-hour and weekly limits is used, with a Compact button once the chat is large. It is part "
+                + "of the display, not the conversation, so it costs no tokens.\n\n"
+                + "Needs Claude Code 2.1.299 or newer. Your settings are not changed."
+            c.addButton(withTitle: "Add It")
+            c.addButton(withTitle: "Cancel")
+            NSApp.activate(ignoringOtherApps: true)
+            guard c.runModal() == .alertFirstButtonReturn else { return }
+        }
+        let r = adding ? PulseSetup.chatRow() : PulseSetup.chatRow("--remove")
+        let a = NSAlert()
+        if r.ok {
+            a.messageText = adding ? "Row added" : "Row removed"
+            a.informativeText = adding
+                ? "It shows in chats started from now on, after Claude’s first reply."
+                : "Chats already open may show it until they are next started."
+        } else {
+            a.alertStyle = .warning
+            a.messageText = adding ? "Couldn't add the row" : "Couldn't remove the row"
+            a.informativeText = String(r.output.suffix(1500))
+        }
+        a.addButton(withTitle: "OK")
+        NSApp.activate(ignoringOtherApps: true)
+        a.runModal()
     }
 
     @objc func toggleStatusLine(_ sender: NSMenuItem) {

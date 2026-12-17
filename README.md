@@ -196,7 +196,7 @@ other windows, other editors, or a plain terminal.
   LaunchAgent in your own home folder. Only ever one of the two, so you never get two icons.
 - **The menu** also holds *Desktop Buddy*, *Buddy Character*, *Buddy Size*, *Usage Warnings*
   (with *Check Usage Now* and previews of each warning), *Compact Chats Automatically*, *Show
-  Usage in Claude Code*, *Reset Session States*, and setting up or removing the hooks.
+  Usage in Claude Code*, *Show Chat Size Above the Message Box*, *Reset Session States*, and setting up or removing the hooks.
 - Native Swift, no Xcode project and no dependencies: `build.sh` compiles a universal
   binary with `swiftc` and assembles the `.app`. Same waiting-state rules as the extension
   (see `scripts/test-waiting.js`).
@@ -304,6 +304,12 @@ at all — never a guess wearing the clothes of a measurement.
   chrome, not conversation, so it costs no tokens, and it is where you are actually looking
   when you run out. `~/.claude/settings.json` is backed up first, and an existing status line
   of your own is never replaced.
+- ***Show Chat Size Above the Message Box*** (same two places) does that for the VS Code chat
+  panel, which has no status line: `410k tokens · cheap to continue for 12 min · 5 h 42% · week
+  12%`, and *gone cold* once the next message would reload the chat. From 200k tokens it has a
+  *Compact…* button that types `/compact` for you and does not send it. *Hide* hides it in that
+  chat. Off until you turn it on, needs Claude Code 2.1.299 or newer, and costs no tokens. It is
+  a Claude Code mod, copied to `~/.claude/skills/pulse-chat-row/`; no setting is changed.
 
 ### Why a long conversation is the expensive part
 
@@ -563,15 +569,18 @@ buddy.html              the buddy: art, animation, dialogue (shared by VS Code a
 hooks/hook.js           what Claude Code runs on each event; writes the per-session state
 usage-scan.js           token usage from the transcripts, incremental by byte offset
 limits-scan.js          plan limits, pace and the ledger; also the Claude Code status line
+chat-row/               the row above Claude Code's message box, as a Claude Code mod
 scripts/
   install-hooks.js      wires the hooks into ~/.claude/settings.json (backed up first)
   uninstall-hooks.js    removes everything Pulse added
   install-statusline.js "Show Usage in Claude Code"
+  install-row.js        "Show Chat Size Above the Message Box"
   set-autocompact.js    Claude Code's autoCompactWindow, without exempting a model by accident
   build-vsix.js         packages the extension without vsce
   test-waiting.js       the waiting-state rules
   test-limits.js        the usage-limit maths
   test-autocompact.js   what the auto-compact script leaves alone
+  test-row.js           what the row's installer writes and leaves alone
 macos/
   ClaudePulse.swift     the menu bar app
   DesktopBuddy.swift    one transparent panel per screen, hosting buddy.html
@@ -608,11 +617,14 @@ machine with Pulse installed:
 node scripts/test-waiting.js        # the waiting-state rules
 node scripts/test-limits.js         # the usage-limit maths
 node scripts/test-autocompact.js    # what the auto-compact script leaves alone
+node scripts/test-row.js            # what the row's installer writes and leaves alone
+claude plugin test chat-row         # the row itself; needs a current Claude Code
 
 # …and the same suites through the runtime the macOS app uses:
 PULSE_HOOK_BIN=/Applications/ClaudePulse.app/Contents/MacOS/pulse-hook node scripts/test-waiting.js
 PULSE_LIMITS_BIN=/Applications/ClaudePulse.app/Contents/MacOS/pulse-hook node scripts/test-limits.js
 PULSE_LIMITS_BIN=/Applications/ClaudePulse.app/Contents/MacOS/pulse-hook node scripts/test-autocompact.js
+PULSE_LIMITS_BIN=/Applications/ClaudePulse.app/Contents/MacOS/pulse-hook node scripts/test-row.js
 ```
 
 The two runtimes must agree. The app's single-instance lock lives in the real home folder, so
@@ -653,6 +665,7 @@ quit an installed copy before testing a fresh build.
 | Claude Pulse: Reset Session States | Clears stuck states |
 | Claude Pulse: Token Usage Report | The full report across all projects |
 | Claude Pulse: Show Usage Inside Claude Code | Adds the status line under the Claude Code prompt |
+| Claude Pulse: Show Chat Size Above the Message Box | Adds the row above Claude Code's message box |
 | Claude Pulse: Compact Conversations Automatically | Sets Claude Code's auto-compact point |
 | Claude Pulse: Check Usage Now | Asks Claude Code for a fresh usage reading |
 
@@ -696,7 +709,8 @@ From a terminal: `ClaudePulse --setup-hooks`, `--remove-hooks`, `--check-usage`,
 
 - **What it reads:** Claude Code's hook events, its transcripts under `~/.claude/projects/`,
   its cached usage in `~/.claude.json`, and `~/.claude/settings.json`.
-- **What it writes:** its own folder, `~/.claude/claude-pulse/`. It changes
+- **What it writes:** its own folder, `~/.claude/claude-pulse/`, and `~/.claude/skills/pulse-chat-row/`
+  if you turn on the row above the message box. It changes
   `~/.claude/settings.json` only to add or remove its hooks, the optional status line and the
   optional auto-compact size, and backs the file up first every time. It never writes to
   `~/.claude.json` or to a transcript.
@@ -711,7 +725,8 @@ node scripts/uninstall-hooks.js
 code --uninstall-extension warroom.claude-pulse
 ```
 
-That removes the hooks, the Claude Code status line if you added one, `~/.claude/claude-pulse/`
+That removes the hooks, the Claude Code status line and the row above the message box
+if you added them, `~/.claude/claude-pulse/`
 and the start-at-login agent. The macOS app's *Remove Claude Code Hooks…* does the same and
 also clears its login item, so dragging `ClaudePulse.app` to the Trash afterwards leaves
 nothing behind. If you only ever used the app and deleted it without that step, the one file

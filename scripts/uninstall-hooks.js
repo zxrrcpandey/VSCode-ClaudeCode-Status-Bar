@@ -18,6 +18,7 @@ const PULSE_DIR = path.join(HOME, '.claude', 'claude-pulse');
 const AGENT = path.join(HOME, 'Library', 'LaunchAgents', 'com.warroom.claude-pulse.plist');
 // Both flavours: `node ".../claude-pulse/hook.js"` and the native runner.
 const MARKERS = [path.join('claude-pulse', 'hook.js'), path.join('claude-pulse', 'pulse-hook')];
+const ROW = path.join(HOME, '.claude', 'skills', 'pulse-chat-row');
 const STATUSLINE_MARKER = path.join('claude-pulse', 'limits-scan.js');
 
 function isPulseCommand(h) {
@@ -84,6 +85,14 @@ function main() {
   }
   fs.rmSync(PULSE_DIR, { recursive: true, force: true });
   console.log('Removed ' + PULSE_DIR);
+  // The chat row, if it is ours: the same test as in install-row.js.
+  try {
+    const m = JSON.parse(fs.readFileSync(path.join(ROW, '.claude-plugin', 'plugin.json'), 'utf8'));
+    if (m.name === 'pulse-chat-row' && String(m.homepage).includes('VSCode-ClaudeCode-Status-Bar')) {
+      fs.rmSync(ROW, { recursive: true, force: true });
+      console.log('Removed the chat row ' + ROW);
+    }
+  } catch { /* not installed, or not ours */ }
   // The app removes this itself when it can, but dragging it to the Trash is
   // the expected way to uninstall a DMG app — and a LaunchAgent left in the
   // user's own home folder would have launchd chasing a deleted executable at

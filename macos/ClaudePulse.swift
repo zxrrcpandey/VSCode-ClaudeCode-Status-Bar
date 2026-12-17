@@ -435,7 +435,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             LoginItem.set(true)
         }
 
-        DispatchQueue.global(qos: .utility).async { PulseSetup.updateHooks() }
+        DispatchQueue.global(qos: .utility).async {
+            PulseSetup.updateHooks()
+            _ = PulseSetup.chatRow("--update")
+        }
         if UserDefaults.standard.bool(forKey: "buddyVisible") { buddy.show() }
         // First launch on a new Mac: offer to connect to Claude Code.
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in self?.offerSetupIfNeeded() }
@@ -960,6 +963,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusLine.target = self
         statusLine.state = PulseSetup.statusLineInstalled() ? .on : .off
         menu.addItem(statusLine)
+        // The same figures in the VS Code chat panel, which has no status line.
+        let chatRow = NSMenuItem(title: "Show Chat Size Above the Message Box",
+                                 action: #selector(toggleChatRow(_:)), keyEquivalent: "")
+        chatRow.target = self
+        chatRow.state = PulseSetup.chatRowInstalled() ? .on : .off
+        menu.addItem(chatRow)
 
         if PulseSetup.vscodeCLI() != nil && PulseSetup.bundledVSIX != nil {
             let vs = NSMenuItem(title: "Install VS Code Extension…", action: #selector(installVSCodeMenu(_:)), keyEquivalent: "")

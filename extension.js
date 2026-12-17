@@ -73,6 +73,13 @@ function syncInstalledHook() {
   // of the same script read and write one history file, several times a
   // second. Keep it current for the same reason hook.js is kept current.
   syncInstalled(['limits-scan.js'], ['limits-scan.js']);
+  runRowScript(['--update'], () => { /* best effort, like the two above */ });
+}
+
+/* The row above Claude Code's message box. See scripts/install-row.js. */
+function runRowScript(args, done) {
+  cp.execFile(process.execPath, [path.join(__dirname, 'scripts', 'install-row.js')].concat(args),
+    { env: Object.assign({}, process.env, { ELECTRON_RUN_AS_NODE: '1' }), timeout: 20000 }, done);
 }
 
 function detectGitName() {
@@ -1372,6 +1379,30 @@ function activate(context) {
             : 'Claude Pulse: status line added — restart Claude Code to see it.');
           void stdout;
         });
+    })
+  );
+
+  // The same figures where a status line cannot reach: Claude Code's chat
+  // panel has no status line, but it draws a row for a mod.
+  context.subscriptions.push(
+    vscode.commands.registerCommand('claudePulse.chatRow', async () => {
+      const installed = fs.existsSync(path.join(os.homedir(), '.claude', 'skills', 'pulse-chat-row', '.claude-plugin', 'plugin.json'));
+      const verb = installed ? 'Remove' : 'Add';
+      const ok = await vscode.window.showInformationMessage(
+        installed
+          ? 'Remove the Claude Pulse row from above Claude Code\'s message box?'
+          : 'Show a row above Claude Code\'s message box with the size of the chat, how long it stays cheap to continue, and how much of your plan is used? It costs no tokens. Needs Claude Code 2.1.299 or newer.',
+        { modal: true }, verb);
+      if (ok !== verb) return;
+      runRowScript(installed ? ['--remove'] : [], (err, stdout, stderr) => {
+        if (err) {
+          vscode.window.showErrorMessage('Claude Pulse: ' + firstError(stderr, err));
+          return;
+        }
+        vscode.window.showInformationMessage(installed
+          ? 'Claude Pulse: row removed. Chats already open may show it until they are next started.'
+          : 'Claude Pulse: row added. It shows in chats started from now on, after Claude\'s first reply.');
+      });
     })
   );
 

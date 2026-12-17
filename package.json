@@ -2,7 +2,7 @@
   "name": "claude-pulse",
   "displayName": "Claude Pulse",
   "description": "Status bar indicator for Claude Code: working, task progress, needs input, done. 100% local — no API calls.",
-  "version": "0.20.0",
+  "version": "0.21.0",
   "publisher": "warroom",
   "license": "MIT",
   "icon": "media/icon.png",
@@ -63,6 +63,10 @@
       {
         "command": "claudePulse.statusLine",
         "title": "Claude Pulse: Show Usage Inside Claude Code"
+      },
+      {
+        "command": "claudePulse.chatRow",
+        "title": "Claude Pulse: Show Chat Size Above the Message Box"
       },
       {
         "command": "claudePulse.autoCompact",

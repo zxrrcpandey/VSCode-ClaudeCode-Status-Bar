@@ -1,7 +1,7 @@
 # Lessons
 
 Everything that went wrong while building Claude Pulse, why it went wrong, and what the code
-does about it now — from the first status bar item to 0.20.0.
+does about it now — from the first status bar item to 0.21.0.
 
 The README's [Troubleshooting](README.md#troubleshooting) covers some of the same ground by
 symptom, for someone *using* Pulse. This file is for someone *changing* it. There are two ways
@@ -220,6 +220,12 @@ The usage check runs `claude -p /usage`, which Claude Code answers without a mod
   right one forward first; the extension opens only chats whose folder is in its own window.
 - **Never open a terminal's chat by link.** It would run in two places at once. The hook records
   `CLAUDE_CODE_ENTRYPOINT`, and only chats from the VS Code panel get the button.
+- **A mod loads from `~/.claude/skills/<name>/`, with no setting to write.** Every session picks
+  it up, deleting the folder removes it, and 2.1.69 starts normally and ignores it. Its name must
+  not start with `claude-`: `claude plugin validate` refuses that as Anthropic's, although the
+  same folder loads.
+- **An empty draft may be one nobody could read.** A mod's `$.prompt.read()` answers with empty
+  text where the box cannot be read, so the Compact button inserts and never replaces.
 
 ## macOS and AppKit
 

@@ -1,0 +1,9 @@
+{
+  "name": "pulse-chat-row",
+  "version": "0.21.0",
+  "description": "One row above Claude Code's message box: how big this chat is, how long it stays cheap to continue, and how much of your plan is used",
+  "author": { "name": "Rahul Pandey" },
+  "homepage": "https://github.com/zxrrcpandey/VSCode-ClaudeCode-Status-Bar",
+  "license": "MIT",
+  "types": "./types/index.d.ts"
+}

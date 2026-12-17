@@ -19,7 +19,9 @@ const FILES = ['package.json', 'extension.js', 'usage-scan.js', 'limits-scan.js'
 // hooks/ ships too: the extension keeps the installed hook in sync with it.
 const DIRS = ['media', 'hooks'];
 // Only the scripts the extension itself runs — not the build tooling.
-const SCRIPTS = ['install-statusline.js', 'set-autocompact.js'];
+const SCRIPTS = ['install-statusline.js', 'set-autocompact.js', 'install-row.js'];
+// The chat row, less its tests.
+const ROW = ['.claude-plugin/plugin.json', 'hooks/hooks.json', 'hooks/register.tsx', 'types/index.d.ts'];
 
 const build = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-pulse-vsix-'));
 const ext = path.join(build, 'extension');
@@ -31,6 +33,10 @@ for (const d of DIRS) {
 }
 fs.mkdirSync(path.join(ext, 'scripts'));
 for (const f of SCRIPTS) fs.copyFileSync(path.join(ROOT, 'scripts', f), path.join(ext, 'scripts', f));
+for (const f of ROW) {
+  fs.mkdirSync(path.dirname(path.join(ext, 'chat-row', f)), { recursive: true });
+  fs.copyFileSync(path.join(ROOT, 'chat-row', f), path.join(ext, 'chat-row', f));
+}
 
 const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 fs.writeFileSync(path.join(build, '[Content_Types].xml'), `<?xml version="1.0" encoding="utf-8"?>
