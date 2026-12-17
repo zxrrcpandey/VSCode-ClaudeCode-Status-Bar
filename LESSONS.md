@@ -1,7 +1,7 @@
 # Lessons
 
 Everything that went wrong while building Claude Pulse, why it went wrong, and what the code
-does about it now — from the first status bar item to 0.19.0.
+does about it now — from the first status bar item to 0.20.0.
 
 The README's [Troubleshooting](README.md#troubleshooting) covers some of the same ground by
 symptom, for someone *using* Pulse. This file is for someone *changing* it. There are two ways
@@ -72,6 +72,16 @@ does now. Put the bug in the log as well. Write down only what was measured or s
 - **What subagent events do carry.** The `Agent` tool's `PreToolUse` has the task description
   and type; its result names the real agent id, which is what tells parallel agents of the
   same type apart.
+- **One unknown hook name switches off every setting.** Claude Code up to 2.1.331 answers a
+  name it does not know with *Settings Error* and skips the whole file, permissions included.
+  Run in a real terminal, 2.1.69 did so for `StopFailure`, which Pulse has registered for a long
+  time, and started normally with `Stop` alone. New names are registered only when every Claude
+  Code found on the machine is 2.1.332 or newer, and taken out again when one is not.
+- **`Stop` does not fire when you press Stop.** An interrupted turn kept counting as "working"
+  until something else happened. `Interrupt` says it, and the events of a tool that finishes
+  late must not bring the turn back.
+- **Ask to hear of a model change after it, not before.** A `PreModelSwitch` hook can block the
+  change, and so can one that times out. `PostModelSwitch` carries the same figures and cannot.
 - **`SessionStart` with source `compact` is not a new session** and must not reset its state.
 - **A response that dies ends in `StopFailure`.** And because any closing event can be missed,
   nothing is trusted to stay true: a session with no events for 60 minutes is dropped, a state
@@ -94,6 +104,13 @@ does now. Put the bug in the log as well. Write down only what was measured or s
 - **The cache lifetime is in the transcript, so read it.** It was an hour on the account this
   was built on and can be five minutes. With five minutes, a reminder timed fifteen minutes
   ahead would have fired after every single reply.
+- **A cached read is not a tenth of an input token on every model.** It is a twentieth on
+  Opus 5.5 and a fortieth on Fable 5.1 and 5.2. One weight for all of them put re-reading at
+  56% of the spend on Fable 5.2 where list prices made it 20%. Prices are now a table by model,
+  and the ledger was given a new file name, because old and new units do not mix.
+- **A feature in the changelog is not a feature that happens.** Claude Code summarises large
+  idle chats by itself, and the reminder was nearly removed for it. The transcripts mark each
+  time one was used (`compactMetadata.precomputed`): 62 of 231 returns, with 163 full reloads.
 - **One unreadable file must not end the scan.** A transcript from a session run under `sudo`,
   a restored backup, a file deleted between the stat and the open: each threw out of the
   reader and killed the whole scan — silently, since every consumer treats no output as a blip
@@ -197,6 +214,12 @@ The usage check runs `claude -p /usage`, which Claude Code answers without a mod
 - **The suites do not load the extension.** An undefined variable in the usage quick pick was
   only found by loading `extension.js` under a stubbed `vscode` module and running its
   commands. That check is done by hand; see [Known gaps](#known-gaps).
+
+- **A link opens in whichever window has the focus, and finds only that window's chats.**
+  `vscode://anthropic.claude-code/open?session=…` has no way to name a window. The app brings the
+  right one forward first; the extension opens only chats whose folder is in its own window.
+- **Never open a terminal's chat by link.** It would run in two places at once. The hook records
+  `CLAUDE_CODE_ENTRYPOINT`, and only chats from the VS Code panel get the button.
 
 ## macOS and AppKit
 
@@ -606,9 +629,14 @@ found by review or test did not reach a release.
 | 0.19.0 | New frog walked across the panel after loading | `activity` starts as a walk before the scheduler runs | A hopper turns any walk into hops in the loop | probe in headless Chrome |
 | 0.19.0 | New penguin kept leaping for the ceiling | Leaps were offered to anything that jumps | Offered only with a leap skill above zero | probe in headless Chrome |
 | 0.18.2 | Bobbed up to 3 px on and off the ceiling | The bob used in the air also ran on the ceiling | No bob on the ceiling | review |
+| 0.20.0 | Re-reading shown as a far larger share of the cost than it is on newer models | One cached-read weight for every model | Prices by model | review against the price list |
+| 0.20.0 | An interrupted turn went on counting as working | `Stop` does not fire for it | The `Interrupt` hook | review |
+| 0.20.0 | Older Claude Code in a terminal shows *Settings Error* and ignores `settings.json` | It refuses hook names it does not know | New names are held back; the older ones Pulse already used are not, see below | test in a real terminal |
 
 ## Known gaps
 
+- Claude Code older than about 2.1.89 refuses hook names Pulse registers on every install
+  (`StopFailure` is one). Pulse does not hold those back: the cure is to update that copy.
 - The two menu rows added in 0.16.0, *Keep the usage figures up to date* and *Check Usage
   Now*, have had the code beneath them tested but have not been exercised by a click.
 - The 0.18.0 drawings were checked in the macOS app and in rendered poses. The climbing and

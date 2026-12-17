@@ -50,7 +50,7 @@ const CONFIG = path.join(HOME, '.claude.json');
 const SETTINGS = path.join(HOME, '.claude', 'settings.json');
 const STATE_DIR = path.join(HOME, '.claude', 'claude-pulse', 'state');
 const PROJECTS = path.join(HOME, '.claude', 'projects');
-const HISTORY = path.join(HOME, '.claude', 'claude-pulse', 'limits-history.json');
+const HISTORY = path.join(HOME, '.claude', 'claude-pulse', 'limits-history-v4.json');
 const ASK_STAMP = path.join(HOME, '.claude', 'claude-pulse', 'usage-ask.json');
 
 // A cached reading older than this is reported as stale. Claude Code refreshes
@@ -130,8 +130,8 @@ const FACTOR_MAX_AGE_MS = 14 * 24 * 60 * 60 * 1000;
 // A projection past this is not a warning, it is a broken factor. Say nothing
 // rather than claim the week is gone, and throw the factor away.
 const IMPLAUSIBLE_PERCENT = 150;
-// How long the server keeps a conversation ready to be re-read at a tenth of
-// the price. Every request restarts the clock; once it runs out, the next
+// How long the server keeps a conversation ready to be re-read at a small part
+// of the price. Every request restarts the clock; once it runs out, the next
 // message writes the whole context back at full price instead. Claude Code
 // asks for the long one on a plan and the short one in a few cases — being on
 // overage is one — and the transcript records which, so it is read, not
@@ -142,25 +142,42 @@ const CACHE_TTL_SHORT_MS = 5 * 60 * 1000;
 // The bounds Claude Code accepts for autoCompactWindow. Outside them it
 // silently falls back to its default, so such a value is not "set".
 const AUTOCOMPACT_MIN = 100000, AUTOCOMPACT_MAX = 1000000;
+// Claude Code leaves idle conversations smaller than this alone.
+const IDLE_COMPACT_MIN = 200000;
 
-// Relative price per token. Output is the expensive part and a cached read is
-// a tenth of a fresh input token. These are ratios, not prices.
-const W_OUT = 5, W_IN = 1, W_CACHE_WRITE = 1.25, W_CACHE_READ = 0.1;
+// Output costs five times an input token on every model, and a cache write
+// 1.25 or 2 times one, by how long it asks to be kept. What a cached read costs
+// is the part that differs, and by a lot: see PRICES.
+const W_OUT = 5, W_WRITE_SHORT = 1.25, W_WRITE_LONG = 2;
 
-// Roughly what a model costs relative to Sonnet. Approximate on purpose: the
-// calibration below divides any constant error straight back out, and the
-// model catalog on disk carries no prices. Fable is flagged in Claude Code's
-// own catalog as drawing down usage much faster than Opus.
-// The third element names the class a per-model window is calibrated against:
-// a window capped to one model only moves when that model is used, so dividing
-// its step by the whole account's spend would learn a factor many times too
-// small and the window that blocks first would be the one that never warns.
-const MODEL_WEIGHT = [
-  [/fable/, 3, 'fable'],
-  [/opus/, 1.7, 'opus'],
-  [/sonnet/, 1, 'sonnet'],
-  [/haiku/, 0.33, 'haiku'],
+// List prices as of 2026-12: [model, dollars per million input tokens, what a
+// cached read costs as a share of that, class]. First match wins, so the last
+// row of each family is also the answer for a newer model than this knows.
+//
+// Until 0.20.0 a read was a tenth of an input token for every model. On Fable
+// 5.2 it is a fortieth, which made re-reading a long conversation look like
+// most of its cost when it was a fifth of it.
+//
+// The class names what a per-model window is calibrated against: a window
+// capped to one model only moves when that model is used, so dividing its step
+// by the whole account's spend would learn a factor many times too small and
+// the window that blocks first would be the one that never warns.
+const PRICES = [
+  [/(fable|mythos)-5-1(?!\d)/, 10, 0.025, 'fable'],
+  [/(fable|mythos)-5(?!-\d(?!\d))/, 10, 0.1, 'fable'],
+  [/fable|mythos/, 8, 0.025, 'fable'],
+  [/opus-(4|5(?!-\d(?!\d)))/, 5, 0.1, 'opus'],
+  [/opus/, 4, 0.05, 'opus'],
+  [/sonnet-4/, 3, 0.1, 'sonnet'],
+  [/sonnet-5(?!-\d(?!\d))/, 2, 0.1, 'sonnet'],
+  [/sonnet/, 2, 0.05, 'sonnet'],
+  [/haiku-4/, 1, 0.1, 'haiku'],
+  // Five times dearer once the prompt is past 100k tokens; see rateFor.
+  [/haiku/, 0.1, 0.1, 'haiku'],
 ];
+// Units are input tokens on the current Sonnet, so the thresholds above that
+// count units keep the meaning they were chosen with.
+const UNIT_PRICE = 2;
 // Every bucket totals this key as well as the per-model one.
 const ALL = 'a';
 
@@ -178,17 +195,34 @@ function ms(v) {
 
 function num(v) { return typeof v === 'number' && isFinite(v) ? v : 0; }
 
-function modelWeight(model) {
+/* { price, read, cls } for a model and the size of the prompt it was given. */
+function rateFor(model, prompt) {
   const m = String(model || '').toLowerCase();
-  for (const [re, w] of MODEL_WEIGHT) if (re.test(m)) return w;
-  return 1;
+  for (const [re, price, read, cls] of PRICES) {
+    if (!re.test(m)) continue;
+    const long = cls === 'haiku' && price < 1 && num(prompt) > 100000;
+    return { price: long ? price * 5 : price, read, cls };
+  }
+  return { price: UNIT_PRICE, read: 0.1, cls: 'other' };
 }
 
 /* Which per-model total this turn also counts towards. */
-function modelClass(model) {
-  const m = String(model || '').toLowerCase();
-  for (const [re, , cls] of MODEL_WEIGHT) if (re.test(m)) return cls;
-  return 'other';
+function modelClass(model) { return rateFor(model, 0).cls; }
+
+function promptTokens(usage) {
+  return num(usage.input_tokens) + num(usage.cache_creation_input_tokens) + num(usage.cache_read_input_tokens);
+}
+
+/* What one turn cost, in input tokens of the model that ran it, and how much
+ * of that was re-reading. Writes are split by lifetime where the record says;
+ * older Claude Code versions did not, and those are priced as the short one. */
+function turnCost(usage, rate) {
+  const c = usage.cache_creation && typeof usage.cache_creation === 'object' ? usage.cache_creation : {};
+  const cw = num(usage.cache_creation_input_tokens);
+  const long = Math.min(cw, num(c.ephemeral_1h_input_tokens));
+  const read = num(usage.cache_read_input_tokens) * rate.read;
+  return { read, all: num(usage.output_tokens) * W_OUT + num(usage.input_tokens)
+    + long * W_WRITE_LONG + (cw - long) * W_WRITE_SHORT + read };
 }
 
 /* The class a window's own spend lives in, or ALL for a whole-account one. */
@@ -198,11 +232,8 @@ function classFor(win) {
 
 /* What one assistant turn cost, in units proportional to money. */
 function turnUnits(usage, model) {
-  return modelWeight(model) * (
-    num(usage.output_tokens) * W_OUT +
-    num(usage.input_tokens) * W_IN +
-    num(usage.cache_creation_input_tokens) * W_CACHE_WRITE +
-    num(usage.cache_read_input_tokens) * W_CACHE_READ);
+  const rate = rateFor(model, promptTokens(usage));
+  return turnCost(usage, rate).all * rate.price / UNIT_PRICE;
 }
 
 function median(xs) {
@@ -716,7 +747,7 @@ function applyUsage(out, usage, model, at, effort) {
   // Everything the model was given: what the next turn will re-read.
   const ctx = inp + cw + cr;
   if (ctx <= 0) return;
-  const cost = o * W_OUT + inp * W_IN + cw * W_CACHE_WRITE + cr * W_CACHE_READ;
+  const cost = turnUnits(usage, model);
   out.ctx = ctx;
   out.at = at;
   out.model = model;
@@ -732,15 +763,16 @@ function applyUsage(out, usage, model, at, effort) {
  * the recent turns rather than taken from the newest one.
  *
  * One turn is not a sound basis for a sentence about every turn: output
- * carries five times the weight of a cached read, so the same conversation at
- * the same size reads as 97% after "yes, that's right" and 43% after a long
- * patch. Totalling the turns measures the conversation instead of the reply. */
-function addRecent(agg, usage) {
-  const inp = num(usage.input_tokens), cw = num(usage.cache_creation_input_tokens),
-    cr = num(usage.cache_read_input_tokens), o = num(usage.output_tokens);
-  if (inp + cw + cr <= 0) return;
-  agg.cost += o * W_OUT + inp * W_IN + cw * W_CACHE_WRITE + cr * W_CACHE_READ;
-  agg.cacheRead += cr;
+ * weighs so much more than a cached read that the same conversation at the
+ * same size reads as nearly all re-reading after "yes, that's right" and
+ * mostly writing after a long patch. Totalling the turns measures the conversation instead of the reply. */
+function addRecent(agg, usage, model) {
+  const prompt = promptTokens(usage);
+  if (prompt <= 0) return;
+  const rate = rateFor(model, prompt), c = turnCost(usage, rate);
+  // In money rather than tokens, so a chat that changed model adds up.
+  agg.cost += c.all * rate.price;
+  agg.reread += c.read * rate.price;
   agg.turns += 1;
 }
 
@@ -765,9 +797,9 @@ function sessionStats(file, seed) {
 function statsOverTail(file, bytes, seed) {
   const out = { ctx: 0, model: null, effort: null, at: 0, turn: null,
                 compactedAt: 0, compactTrigger: null, preTokens: null, postTokens: null, blocked: null,
-                cacheTtlMs: 0, cacheExpiresAt: 0, reloadTimes: null, title: null };
+                cacheTtlMs: 0, cacheExpiresAt: 0, reloadTimes: null, reloadUsd: null, title: null };
   let named = null, aiNamed = null;
-  const agg = { cost: 0, cacheRead: 0, turns: 0 };
+  const agg = { cost: 0, reread: 0, turns: 0 };
   const seenIds = {};
   for (const line of tailOf(file, bytes)) {
     if (!line || line.charCodeAt(0) !== 123) continue;         // '{'
@@ -798,7 +830,7 @@ function statsOverTail(file, bytes, seed) {
       // Turns before a compaction were paying for a conversation that no
       // longer exists. Counting them would keep asking for a /compact that
       // has just happened.
-      agg.cost = 0; agg.cacheRead = 0; agg.turns = 0;
+      agg.cost = 0; agg.reread = 0; agg.turns = 0;
       continue;
     }
 
@@ -823,7 +855,7 @@ function statsOverTail(file, bytes, seed) {
     const id = typeof m.id === 'string' ? m.id.slice(-ID_KEY_LEN) : null;
     if (!id || !seenIds[id]) {
       if (id) seenIds[id] = true;
-      addRecent(agg, m.usage);
+      addRecent(agg, m.usage, m.model);
     }
     applyUsage(out, m.usage, m.model || null, at, j.effort || null);
   }
@@ -840,8 +872,7 @@ function statsOverTail(file, bytes, seed) {
   }
   if (out.turn) {
     out.turn.turns = agg.turns;
-    out.turn.contextShare = agg.cost > 0 ? (agg.cacheRead * W_CACHE_READ) / agg.cost
-      : (out.turn.cost > 0 ? (out.turn.cacheRead * W_CACHE_READ) / out.turn.cost : 0);
+    out.turn.contextShare = agg.cost > 0 ? agg.reread / agg.cost : 0;
     // When this conversation stops being cheap to come back to. The clock
     // restarts with every request, so it runs from the newest reply. Subagent
     // traffic was skipped above, rightly: it re-reads its own context and
@@ -852,10 +883,16 @@ function statsOverTail(file, bytes, seed) {
     // 11% of a week between them — each one as much as eleven ordinary
     // replies — and the only moment it is cheap to avoid is before leaving.
     if (out.cacheTtlMs) out.cacheExpiresAt = out.at + out.cacheTtlMs;
+    // The reload writes the whole context back at the same lifetime.
+    const rate = rateFor(out.model, out.ctx);
+    const reload = out.ctx * (out.cacheTtlMs === CACHE_TTL_LONG_MS ? W_WRITE_LONG : W_WRITE_SHORT) * rate.price;
+    // At list prices. A plan is not billed this way, so whatever shows it has
+    // to say which prices these are.
+    if (out.cacheTtlMs) out.reloadUsd = reload / 1e6;
     // What that reload costs next to an ordinary reply here, once there are
     // enough recent replies to say what ordinary is.
     if (agg.turns >= MIN_SHARE_TURNS && agg.cost > 0) {
-      out.reloadTimes = (out.ctx * W_CACHE_WRITE) / (agg.cost / agg.turns);
+      out.reloadTimes = reload / (agg.cost / agg.turns);
     }
   }
   // A successful turn after a rejection is proof the session recovered. The
@@ -937,6 +974,27 @@ function autoCompactState(cfg) {
   };
 }
 
+/* Whether Claude Code may compact an idle conversation by itself.
+ *
+ * Since 2.1.290 (2.1.314 in VS Code) it can summarise a conversation of 200k
+ * tokens or more shortly before its cache runs out, and use that summary in
+ * place of the whole thing if you come back late. It does not always: over 45
+ * days on the machine this was written on, 229 returns after more than an hour
+ * to a chat that size found a summary 62 times and reloaded everything 163
+ * times. Nothing on disk says beforehand which it will be — the transcript
+ * only records one once it has been used, as `precomputed` — so this says it
+ * is allowed, never that it will happen. */
+function idleCompactState(cfg) {
+  const s = readJSON(SETTINGS) || {};
+  const env = s.env && typeof s.env === 'object' ? s.env : {};
+  const min = Number(env.CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS);
+  return {
+    on: s.idleCompaction !== false && s.autoCompactEnabled !== false
+      && !(cfg && cfg.autoCompactEnabled === false),
+    minTokens: min > 0 ? min : IDLE_COMPACT_MIN,
+  };
+}
+
 // --------------------------------------------------------------- persistence
 
 function saveHistory(hist) {
@@ -1004,9 +1062,10 @@ function scan() {
 
   let hist = readJSON(HISTORY);
   if (!hist || typeof hist !== 'object') hist = {};
-  // v3: buckets hold per-model totals and factors carry their plan tier, so a
-  // v2 reader and a v3 reader must not share a file.
-  if (hist.v !== 3) hist = { v: 3, buckets: {}, files: {}, anchors: [], factors: {}, from: null };
+  // v4: units are counted at current prices. Buckets and factors learnt with
+  // the old ones mean something else, and a window still running an older build
+  // goes on writing its own — hence a file of another name, not just a number.
+  if (hist.v !== 4) hist = { v: 4, buckets: {}, files: {}, anchors: [], factors: {}, from: null };
 
   const ledger = updateLedger(hist, now);
   const ledgerStats = ledger.stats;
@@ -1066,6 +1125,7 @@ function scan() {
     } : null,
     sessions,
     autoCompact: autoCompactState(cfg),
+    idleCompact: idleCompactState(cfg),
     check: usageCheck(cfg, fetchedAt, hist.buckets, now),
     spend: { lastHourUnits: spentLastHour, watchingSince: num(hist.from) || now },
   };
@@ -1113,7 +1173,7 @@ function statusLine(r) {
 
 const isNode = typeof module !== 'undefined' && !!module.exports;
 if (isNode) {
-  module.exports = { scan, statusLine, windowsFrom, sessionStats, turnUnits, modelWeight, modelClass };
+  module.exports = { scan, statusLine, windowsFrom, sessionStats, turnUnits, rateFor, modelClass };
 }
 if (!isNode || require.main === module) {
   const argv = (typeof process !== 'undefined' && process.argv) || [];

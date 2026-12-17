@@ -32,6 +32,14 @@ struct Agent {
     }
 }
 
+struct ModelSwitch {
+    var at: Double
+    var from: String
+    var to: String
+    var ctx: Int
+    var usd: Double
+}
+
 struct Session {
     var id: String
     var cwd: String?
@@ -51,6 +59,13 @@ struct Session {
     var todosTotal: Int?
     var todosActive: String?
     var agents: [Agent]
+    /// Every folder it has reported, the one it started in first.
+    var cwds: [String] = []
+    /// Claude Code's own name for where it runs; "claude-vscode" for the panel.
+    var host: String?
+    var interrupted = false
+    /// A change of model nothing has been sent since.
+    var switched: ModelSwitch?
 
     var project: String {
         if let c = cwd, !c.isEmpty { return (c as NSString).lastPathComponent }
@@ -66,7 +81,7 @@ struct Session {
 }
 
 enum Display: String {
-    case idle, working, waiting, done, error
+    case idle, working, waiting, done, error, stopped
 
     /// Lower sorts first: the most urgent session drives the menu bar.
     var rank: Int {
@@ -74,7 +89,7 @@ enum Display: String {
         case .waiting: return 0
         case .working: return 1
         case .error:   return 2
-        case .done:    return 3
+        case .done, .stopped: return 3
         case .idle:    return 4
         }
     }
@@ -166,13 +181,23 @@ final class StateReader {
                 todosDone: todos?["done"] as? Int,
                 todosTotal: todos?["total"] as? Int,
                 todosActive: todos?["active"] as? String,
-                agents: agents))
+                agents: agents,
+                cwds: (obj["cwds"] as? [String]) ?? [],
+                host: obj["host"] as? String,
+                interrupted: (obj["interrupted"] as? Bool) ?? false,
+                switched: (obj["switched"] as? [String: Any]).map {
+                    ModelSwitch(at: ($0["at"] as? Double) ?? 0, from: ($0["from"] as? String) ?? "",
+                                to: ($0["to"] as? String) ?? "", ctx: ($0["ctx"] as? Int) ?? 0,
+                                usd: ($0["usd"] as? Double) ?? 0)
+                }))
         }
         return out
     }
 
     /// Mirrors extension.js effectiveState() exactly — see scripts/test-waiting.js.
     static func effectiveState(_ s: Session, _ now: Double, _ cfg: Settings) -> Display {
+        // Stopped by hand: shown for as long as a finished turn is, then idle.
+        if s.state == "idle", s.interrupted, now - (s.endedAt ?? 0) <= cfg.doneFadeMs { return .stopped }
         if s.state == "done" || s.state == "error" {
             if now - (s.endedAt ?? s.updatedAt) > cfg.doneFadeMs { return .idle }
             return s.state == "error" ? .error : .done
@@ -295,10 +320,10 @@ final class UsageScanner {
         for i in 0..<days {
             for (model, out) in byDayModel[key(i)] ?? [:] { totals[model, default: 0] += out }
         }
-        return totals.sorted { $0.value > $1.value }.map { (shortModel($0.key), $0.value) }
+        return totals.sorted { $0.value > $1.value }.map { (Self.shortModel($0.key), $0.value) }
     }
 
-    private func shortModel(_ m: String) -> String {
+    static func shortModel(_ m: String) -> String {
         var s = m.hasPrefix("claude-") ? String(m.dropFirst(7)) : m
         if let r = s.range(of: "-20[0-9]{6}$", options: .regularExpression) { s.removeSubrange(r) }
         return s
@@ -313,7 +338,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var timer: Timer?
     private var dirSource: DispatchSourceFileSystemObject?
     private var dirFD: CInt = -1
-    private var sessions: [Session] = []
+    var sessions: [Session] = []
     private var cfg = Settings.load()
     let usage = UsageScanner()
     private var spinnerFrame = 0
@@ -410,6 +435,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             LoginItem.set(true)
         }
 
+        DispatchQueue.global(qos: .utility).async { PulseSetup.updateHooks() }
         if UserDefaults.standard.bool(forKey: "buddyVisible") { buddy.show() }
         // First launch on a new Mac: offer to connect to Claude Code.
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in self?.offerSetupIfNeeded() }
@@ -454,6 +480,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if menuOpen { refreshOpenMenu() }
         if buddy.isVisible { buddy.post(buddyPayload()) }
         notifyIfNeeded()
+        evaluateSwitch()
     }
 
     /// The payload shape buddy.html expects (same as the VS Code extension's).
@@ -466,7 +493,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if let u = buddyUsage() { p["usage"] = u }
             return p
         }
-        var p: [String: Any] = ["state": st.rawValue, "project": s.project]
+        // The character has no pose for a turn cut short; idle is what it is.
+        var p: [String: Any] = ["state": (st == .stopped ? Display.idle : st).rawValue, "project": s.project]
         if let r = s.reason { p["reason"] = r }
         if let t = s.tool { p["tool"] = t }
         if let started = s.startedAt { p["elapsedMs"] = now - started }
@@ -585,6 +613,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case .error:
             text = "⚠ error\(suffix)"
             color = .systemRed
+        case .stopped:
+            text = "◼ stopped\(suffix)"
+            color = .secondaryLabelColor
         case .idle:
             text = "✳"
             color = .tertiaryLabelColor
@@ -667,8 +698,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func sessionLine(_ s: Session, _ now: Double) -> String {
         let st = StateReader.effectiveState(s, now, cfg)
-        let icon = ["idle": "✳", "working": "⟳", "waiting": "🔔", "done": "✓", "error": "⚠"][st.rawValue] ?? "✳"
-        var line = "\(icon)  \(s.project) — \(st.rawValue)"
+        let icon = ["idle": "✳", "working": "⟳", "waiting": "🔔", "done": "✓", "error": "⚠", "stopped": "◼"][st.rawValue] ?? "✳"
+        // By its chat's name where the scan knows one: several open in one
+        // folder are otherwise the same row repeated.
+        let name = limits.report.sessions.first { $0.id == s.id }?.named ?? s.project
+        var line = "\(icon)  \(name) — \(st.rawValue)"
         if st == .working, let started = s.startedAt { line += " \(Fmt.elapsed(now - started))" }
         return line
     }
@@ -702,7 +736,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 let sid = s.id
                 let item = NSMenuItem(title: sessionLine(s, now), action: #selector(openProject(_:)), keyEquivalent: "")
                 item.target = self
-                item.representedObject = s.cwd
+                item.representedObject = s.id
                 item.toolTip = s.cwd
                 menu.addItem(item)
                 liveRows.append((item, { [weak self] in
@@ -855,6 +889,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         away.target = self
         away.state = policy.awayNudge ? .on : .off
         warnMenu.addItem(away)
+        let swap = NSMenuItem(title: "Tell me when changing model reloads a chat",
+                              action: #selector(toggleSwitchNudge(_:)), keyEquivalent: "")
+        swap.target = self
+        swap.state = policy.switchNudge ? .on : .off
+        warnMenu.addItem(swap)
         let fresh = NSMenuItem(title: "Keep the usage figures up to date",
                                action: #selector(toggleAutoCheck(_:)), keyEquivalent: "")
         fresh.target = self
@@ -940,8 +979,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // MARK: Actions
 
     @objc private func openProject(_ sender: NSMenuItem) {
-        guard let path = sender.representedObject as? String else { return }
-        NSWorkspace.shared.open(URL(fileURLWithPath: path))
+        guard let id = sender.representedObject as? String,
+              let s = sessions.first(where: { $0.id == id }) else { return }
+        if ChatOpener.open(s) { return }
+        if let path = s.cwd { NSWorkspace.shared.open(URL(fileURLWithPath: path)) }
     }
 
     @objc private func toggleBuddy(_ sender: NSMenuItem) {

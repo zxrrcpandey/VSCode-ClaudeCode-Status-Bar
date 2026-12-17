@@ -34,6 +34,8 @@ const awayMuted = {};
 // How long before a conversation goes cold to say so — long enough to act on,
 // short enough that most pauses never reach it. The same lead the macOS app uses.
 const AWAY_LEAD_MS = 15 * 60 * 1000;
+// A change of model older than this was not just made, and is not news.
+const SWITCH_FRESH_MS = 2 * 60 * 1000;
 // Where Claude Code's own auto-compact point can be moved to. The first is the
 // one offered by name; see scripts/set-autocompact.js for where it comes from.
 const COMPACT_PRESETS = [250000, 400000];
@@ -68,7 +70,7 @@ function syncInstalledHook() {
   syncInstalled(['hook.js'], ['hooks', 'hook.js']);
   // The status line runs its own copy of limits-scan.js, pinned when it was
   // installed and never refreshed — so after an upgrade two different builds
-  // of the same script read and write one limits-history.json, several times a
+  // of the same script read and write one history file, several times a
   // second. Keep it current for the same reason hook.js is kept current.
   syncInstalled(['limits-scan.js'], ['limits-scan.js']);
 }
@@ -359,7 +361,7 @@ function maybeCheckUsage() {
  * something about it. Mirrors LimitPolicy.goingCold() in macos/Limits.swift.
  *
  * The server keeps a conversation ready for a while after each reply; once
- * that runs out, the next message loads all of it again at full price. Past
+ * that runs out, the next message loads all of it again. Past
  * that point there is nothing useful left to say, because compacting a cold
  * conversation has to load it first. */
 function goingCold(now) {
@@ -396,10 +398,77 @@ function cacheLine(s, now) {
   if (!(s.state === 'done' || s.state === 'idle' || s.state === 'error' || s.waitingConfirmed)) return '';
   const at = clockText(s.cacheExpiresAt);
   return s.cacheExpiresAt > now
-    ? 'Cheap to continue until ' + at + ' — then the next message reloads all of it.'
+    ? 'Cheap to continue until ' + at + ' — then the next message reloads all of it' + reloadPrice(s) + '.'
     // Compacting now would have to load it all first, so that is no longer
     // the advice. What is still free is not coming back at all.
-    : 'Gone cold at ' + at + ' — the next message reloads all of it. Done with it? Start a new chat.';
+    : 'Gone cold at ' + at + ' — the next message reloads all of it' + reloadPrice(s)
+      + (mayCompactIdle(s) ? ', unless Claude Code has a summary ready' : '') + '. Done with it? Start a new chat.';
+}
+
+/* Nobody on a plan is billed this, so it never appears without saying whose
+ * prices they are. */
+function reloadPrice(s) {
+  return s.reloadUsd >= 0.1 ? ' (about $' + s.reloadUsd.toFixed(2) + ' at API prices)' : '';
+}
+
+/* Claude Code can summarise a big idle chat itself, and often does not. See
+ * idleCompactState() in limits-scan.js: allowed is all that can be known. */
+function mayCompactIdle(s) {
+  const ic = limitsData && limitsData.idleCompact;
+  return !!(ic && ic.on && s.ctx >= ic.minTokens);
+}
+
+/* Opens a chat in this window, by Claude Code's own link. With `prompt`, its
+ * message box is filled in but nothing is sent. The link goes to whichever
+ * window has the focus, so this is only for something just clicked here. */
+async function openChat(id, prompt) {
+  if (!/^[\w-]+$/.test(String(id || ''))) return false;
+  // One running in a terminal would be started a second time.
+  const live = sessions.find((x) => x.session_id === id);
+  if (!live || live.host !== 'claude-vscode' || !sessionMatchesWorkspace(live)) return false;
+  if (!vscode.extensions.getExtension('anthropic.claude-code')) return false;
+  const q = 'session=' + encodeURIComponent(id) + (prompt ? '&prompt=' + encodeURIComponent(prompt) : '');
+  try {
+    return await vscode.env.openExternal(vscode.Uri.from({
+      scheme: vscode.env.uriScheme, authority: 'anthropic.claude-code', path: '/open', query: q,
+    }));
+  } catch { return false; }
+}
+
+/* The model was just changed in a chat whose cache is still warm. Each model
+ * has its own, so the next message loads everything again — and until it is
+ * sent, changing back costs nothing. */
+const switchSaid = new Set();
+function maybeWarnSwitch() {
+  if (!vscode.window.state.focused) return;
+  const cfg = limitSettings();
+  if (!cfg.show || !cfg.switchReminder) return;
+  const now = Date.now();
+  for (const s of sessions) {
+    const w = s.switched;
+    if (!w || !(w.ctx >= cfg.awayWarn) || now - w.at > SWITCH_FRESH_MS) continue;
+    const key = s.session_id + ':' + w.at;
+    if (switchSaid.has(key)) continue;
+    switchSaid.add(key);
+    const known = limitsData && limitsData.sessions && limitsData.sessions[s.session_id];
+    const name = known ? chatName(known) : (s.cwd ? path.basename(s.cwd) : 'this chat');
+    const open = 'Open chat';
+    unlessAppRuns(() => vscode.window.showWarningMessage(
+      'Claude Pulse: ' + name + ' moved from ' + shortModel(w.from) + ' to ' + shortModel(w.to)
+        + '. Its next message loads all ' + fmtTok(w.ctx) + ' tokens again'
+        + (w.usd >= 0.1 ? ' (about $' + w.usd.toFixed(2) + ' at API prices)' : '')
+        + '. Not worth it? Switch back before you send anything.',
+      open).then((c) => { if (c === open) openChat(s.session_id); }));
+    return;
+  }
+}
+
+/* Where the macOS app is running it says these things on the screen itself. */
+function unlessAppRuns(say) {
+  if (process.platform !== 'darwin') { say(); return; }
+  cp.execFile('pgrep', ['-x', 'ClaudePulse'], { timeout: 3000 }, (err, stdout) => {
+    if (err || !String(stdout).trim()) say();
+  });
 }
 
 /* One reminder per pause, and only to someone looking at this window: fifteen
@@ -416,27 +485,31 @@ function maybeRemindAway() {
     const times = typeof s.reloadTimes === 'number' && s.reloadTimes >= 2
       ? ' — about what ' + Math.round(s.reloadTimes) + ' ordinary replies there cost' : '';
     const reload = ' holds ' + fmtTok(s.ctx) + ' tokens, and after ' + by
-      + ' the next message there loads all of it again at full price' + times + '.';
-    const mute = 'Not this chat';
+      + ' the next message there loads all of it again' + times + '.';
+    const open = 'Open chat', mute = 'Not this chat';
+    const chose = (prompt) => (c) => {
+      if (c === mute) awayMuted[s.id] = Date.now() + 12 * 3600000;
+      else if (c) {
+        openChat(s.id, prompt).then((ok) => {
+          if (ok || !prompt) return;
+          vscode.env.clipboard.writeText(prompt);
+          vscode.window.setStatusBarMessage('Claude Pulse: could not open that chat — ' + prompt + ' is on the clipboard', 6000);
+        });
+      }
+    };
     if (s.waitingConfirmed) {
       vscode.window.showWarningMessage(
         'Claude Pulse: ' + chatName(s) + ' is waiting for your answer. It' + reload + ' Answering before then avoids it.',
-        mute).then((c) => { if (c === mute) awayMuted[s.id] = Date.now() + 12 * 3600000; });
+        open, mute).then(chose());
       return;
     }
-    const copy = 'Copy /compact';
     vscode.window.showWarningMessage(
       'Claude Pulse: stepping away? ' + chatName(s) + reload
-        + ' Coming back to it later? Type /compact there now. Finished with it? Nothing to do.',
-      copy, mute).then((c) => {
-      if (c === copy) vscode.env.clipboard.writeText('/compact');
-      if (c === mute) awayMuted[s.id] = Date.now() + 12 * 3600000;
-    });
+        + (mayCompactIdle(s) ? ' Claude Code sometimes summarises an idle chat itself, but do not count on it.' : '')
+        + ' Coming back to it later? Run /compact there now. Finished with it? Nothing to do.',
+      'Open with /compact', mute).then(chose('/compact'));
   };
-  if (process.platform !== 'darwin') { say(); return; }
-  cp.execFile('pgrep', ['-x', 'ClaudePulse'], { timeout: 3000 }, (err, stdout) => {
-    if (err || !String(stdout).trim()) say();
-  });
+  unlessAppRuns(say);
 }
 
 /* What to register as Claude Code's status line command.
@@ -481,8 +554,9 @@ function limitSettings() {
     contextWarn: n('contextWarnTokens', 300000, 20000, Number.MAX_SAFE_INTEGER),
     awayReminder: cfg.get('awayReminder') !== false,
     keepFresh: cfg.get('keepUsageFresh') !== false,
-    // Lower than contextWarn: one reload is the whole context at full price,
-    // where an ordinary reply re-reads it for a tenth.
+    switchReminder: cfg.get('modelSwitchReminder') !== false,
+    // Lower than contextWarn: one reload writes the whole context back, at 20
+    // to 80 times what an ordinary reply pays to re-read it.
     awayWarn: n('awayWarnTokens', 200000, 20000, Number.MAX_SAFE_INTEGER),
     weekly: { watch: Math.max(1, weeklyWarn - 25), warn: weeklyWarn, critical: Math.min(100, weeklyWarn + 15) },
     session: { watch: Math.max(1, sessionWarn - 18), warn: sessionWarn, critical: Math.min(100, sessionWarn + 8) },
@@ -719,6 +793,8 @@ function getTimings() {
 }
 
 function effectiveState(s, t, now) {
+  // Stopped by hand: shown for as long as a finished turn is, then idle.
+  if (s.state === 'idle' && s.interrupted && now - (s.ended_at || 0) <= t.doneFadeMs) return 'stopped';
   if ((s.state === 'done' || s.state === 'error') &&
       now - (s.ended_at || s.updated_at || 0) > t.doneFadeMs) return 'idle';
   if (s.state === 'waiting') {
@@ -747,7 +823,7 @@ function effectiveState(s, t, now) {
 }
 
 function pick(list, t, now) {
-  const rank = { waiting: 0, working: 1, error: 2, done: 3, idle: 4 };
+  const rank = { waiting: 0, working: 1, error: 2, done: 3, stopped: 3, idle: 4 };
   let best = null;
   for (const s of list) {
     const st = effectiveState(s, t, now);
@@ -770,6 +846,13 @@ function runningAgents(s, now) {
 function recentDoneAgents(s, now) {
   return Object.values((s && s.agents) || {})
     .filter((a) => a && a.state === 'done' && now - (a.ended_at || 0) < 60 * 1000);
+}
+/* By its chat's name where the scan knows one: several open in one folder are
+ * otherwise the same row repeated. */
+function sessionName(x) {
+  const known = limitsData && limitsData.sessions && limitsData.sessions[x.session_id];
+  if (known && known.title) return chatName(known);
+  return x.cwd ? path.basename(x.cwd) : (x.session_id || '?').slice(0, 8);
 }
 function agentLabel(a) {
   const d = a.desc ? a.desc : '(' + a.type + ' task)';
@@ -934,6 +1017,8 @@ function render() {
     const dur = s.started_at && s.ended_at ? ' ' + fmt(s.ended_at - s.started_at) : '';
     item.text = '$(check) Claude · done' + dur + suffix;
     item.color = new vscode.ThemeColor('charts.green');
+  } else if (st === 'stopped') {
+    item.text = '$(debug-stop) Claude · stopped' + suffix;
   } else {
     item.text = '$(sparkle) Claude';
   }
@@ -953,7 +1038,7 @@ function render() {
   tip.appendMarkdown('**Claude Code sessions**\n\n');
   for (const x of sessions) {
     const e = effectiveState(x, t, now);
-    const name = x.cwd ? path.basename(x.cwd) : (x.session_id || '?').slice(0, 8);
+    const name = sessionName(x);
     let line = '- **' + name + '** — ' + e;
     if (e === 'waiting' && x.waiting_since) {
       line += ' · ' + fmt(now - x.waiting_since);
@@ -1010,12 +1095,14 @@ function render() {
   tip.appendMarkdown('\n\n_Click for sessions & full usage report_');
   item.tooltip = tip;
   item.show();
-  postBuddy(s, st, now);
+  // The character has no pose for a turn cut short; idle is what it is.
+  postBuddy(s, st === 'stopped' ? 'idle' : st, now);
 }
 
 function refresh() {
   sessions = readSessions();
   render();
+  maybeWarnSwitch();
 }
 
 // When the window is narrow, VS Code culls status bar items from the middle
@@ -1060,13 +1147,14 @@ function activate(context) {
         vscode.window.showInformationMessage('Claude Pulse: no active Claude Code sessions.');
         return;
       }
-      const icons = { waiting: '$(bell)', working: '$(loading~spin)', error: '$(warning)', done: '$(check)', idle: '$(sparkle)' };
+      const icons = { waiting: '$(bell)', working: '$(loading~spin)', error: '$(warning)', done: '$(check)', stopped: '$(debug-stop)', idle: '$(sparkle)' };
       const picks = [];
       for (const x of sessions) {
         const e = effectiveState(x, t, now);
         const agents = runningAgents(x, now);
         picks.push({
-          label: icons[e] + ' ' + (x.cwd ? path.basename(x.cwd) : (x.session_id || '?').slice(0, 8)),
+          label: icons[e] + ' ' + sessionName(x),
+          session: x,
           description: e + (x.tool && e === 'working' ? ' · ' + x.tool : '') +
             (agents.length ? ' · ' + agents.length + ' agent' + (agents.length === 1 ? '' : 's') : ''),
           detail: x.cwd || undefined,
@@ -1084,11 +1172,13 @@ function activate(context) {
       }
       picks.push({ label: '$(graph) Token usage report', description: 'session · today · last 7 days, by model', usage: true });
       picks.push({ label: '$(trash) Reset all session states', description: 'clear stuck indicators', reset: true });
-      const chosen = await vscode.window.showQuickPick(picks, { placeHolder: 'Claude Code sessions' });
+      const chosen = await vscode.window.showQuickPick(picks, { placeHolder: 'Claude Code sessions — pick one to open it' });
       if (chosen && chosen.usage) {
         await vscode.commands.executeCommand('claudePulse.usage');
       } else if (chosen && chosen.reset) {
         await vscode.commands.executeCommand('claudePulse.resetSessions');
+      } else if (chosen && chosen.session && await openChat(chosen.session.session_id)) {
+        // Opened in this window, where its folder is.
       } else if (chosen) {
         try {
           await vscode.commands.executeCommand('workbench.action.terminal.focus');

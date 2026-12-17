@@ -128,6 +128,71 @@ extension AppDelegate {
         }
     }
 
+    /// The model was just changed in a chat whose cache is still warm. Each
+    /// model has its own, so the next message loads everything again — and
+    /// until it is sent, changing back costs nothing. Runs with every state
+    /// refresh, not with the minute's scan: a minute is too late.
+    func evaluateSwitch() {
+        let now = Date().timeIntervalSince1970 * 1000
+        let live = sessions.first { s in
+            guard let w = s.switched else { return false }
+            return w.ctx >= policy.awayWarn && now - w.at < 2 * 60_000
+        }
+        if let kind = banner.showing, kind.hasPrefix("switch:") {
+            // Sent, or changed back: no longer something to decide.
+            if !sessions.contains(where: { $0.switched != nil && kind == "switch:\($0.id)" }) { banner.hide() }
+            return
+        }
+        guard policy.alertsEnabled, policy.switchNudge, !banner.isVisible || banner.showing != "blocked",
+              let s = live, let w = s.switched, LimitPolicy.userIsHere() else { return }
+        let key = "switch:\(s.id):\(Int(w.at))"
+        if snoozed("switch") || alreadyShown(key) { return }
+        markShown(key)
+        present(switchSpec(s, w))
+    }
+
+    private func switchSpec(_ s: Session, _ w: ModelSwitch) -> BannerSpec {
+        let name = limits.report.sessions.first { $0.id == s.id }?.named ?? s.project
+        let from = UsageScanner.shortModel(w.from), to = UsageScanner.shortModel(w.to)
+        var actions = [BannerAction(title: "Don’t tell me again") { [weak self] in self?.setSwitchNudge(false) }]
+        if ChatOpener.window(for: s) != nil {
+            actions.append(BannerAction(title: "Open chat") { ChatOpener.open(s) })
+        }
+        actions.append(BannerAction(title: "Got it", prominent: true) { })
+        return BannerSpec(
+            kind: "switch:\(s.id)",
+            accent: .systemPurple,
+            icon: "🔀",
+            title: "\(to) has to load this chat from scratch",
+            body: "\(name) is ready to continue on \(from). On \(to) its next message loads all "
+                + "\(LimitFmt.tokens(w.ctx)) tokens again\(LimitFmt.apiPrice(w.usd)). "
+                + "Worth it for a long stretch of work; for one quick question, switch back before you send "
+                + "anything, or ask it in a new chat.",
+            fill: nil,
+            fillLabel: nil,
+            actions: actions,
+            autoDismiss: 45)
+    }
+
+    private func setSwitchNudge(_ on: Bool) {
+        UserDefaults.standard.set(on, forKey: "switchNudge")
+        policy = LimitPolicy.load()
+    }
+
+    @objc func toggleSwitchNudge(_ sender: NSMenuItem) { setSwitchNudge(!policy.switchNudge) }
+
+    /// Takes you to the chat with /compact typed and not sent, where that can
+    /// be done; otherwise puts it on the clipboard, as before.
+    private func compactAction(_ id: String) -> BannerAction {
+        if let s = sessions.first(where: { $0.id == id }), ChatOpener.window(for: s) != nil {
+            return BannerAction(title: "Open with /compact") { ChatOpener.open(s, prompt: "/compact") }
+        }
+        return BannerAction(title: "Copy “/compact”") {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString("/compact", forType: .string)
+        }
+    }
+
     private func present(_ spec: BannerSpec) {
         banner.show(spec)
         // Also in Notification Centre: the banner can be missed behind a
@@ -326,18 +391,15 @@ extension AppDelegate {
         let share = s.contextSharePct
         // Say what was actually measured. Averaged over several replies it is
         // a fact about the conversation; taken from one reply it is a fact
-        // about that reply, because output costs five times a cached read and
-        // one short answer sends the share to 97% on its own.
+        // about that reply, because output costs so much more than a cached
+        // read that one short answer sends the share close to 100% on its own.
         let measured = s.turns >= 3
             ? "In \(s.named), re-reading the conversation has been about \(share)% of the cost of your "
                 + "last \(s.turns) replies — you pay for it on every turn."
             : "In \(s.named), the latest reply spent about \(share)% of its cost re-reading the "
                 + "conversation so far, and every reply after it pays that again."
         var actions = [
-            BannerAction(title: "Copy “/compact”") {
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString("/compact", forType: .string)
-            },
+            compactAction(s.id),
             BannerAction(title: "Not this chat") { [weak self] in self?.snooze("compact:\(s.id)", hours: 12) },
             BannerAction(title: "Later", prominent: true) { [weak self] in self?.snooze("compact:\(s.id)", hours: 1) },
         ]
@@ -383,18 +445,20 @@ extension AppDelegate {
         if s.waitingOnUser {
             title = "Claude is waiting — answer before \(by)"
             body = "\(s.named) asked for your input and \(holds)"
-                + "after \(by) it has to load all of that again at full price\(cost). "
+                + "after \(by) it has to load all of that again\(cost). "
                 + "Answering before then avoids it."
+            if let live = sessions.first(where: { $0.id == s.id }), ChatOpener.window(for: live) != nil {
+                actions.append(BannerAction(title: "Open chat") { ChatOpener.open(live) })
+            }
         } else {
             title = "Stepping away? Compact before \(by)"
             body = "\(s.named) last replied \(LimitFmt.ago(now - s.repliedAt)) ago and \(holds)"
-                + "after \(by) your next message there has to load all of it again at full price\(cost). "
-                + "Coming back to it later? Type /compact in that chat now, while it is still cheap. "
+                + "after \(by) your next message there has to load all of it again\(cost). "
+                // Measured, not assumed: it is meant to, and mostly did not.
+                + (mayCompactIdle(s) ? "Claude Code sometimes summarises an idle chat itself, but not reliably. " : "")
+                + "Coming back to it later? Run /compact there now, while it is still cheap. "
                 + "Finished with it? Then there is nothing to do."
-            actions.append(BannerAction(title: "Copy “/compact”") {
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString("/compact", forType: .string)
-            })
+            actions.append(compactAction(s.id))
         }
         actions.append(BannerAction(title: "Not this chat") { [weak self] in self?.snooze("away:\(s.id)", hours: 12) })
         actions.append(BannerAction(title: "Got it", prominent: true) { })
@@ -473,7 +537,7 @@ extension AppDelegate {
             if let e = s.effort, e == "max" || e == "xhigh" {
                 menu.addItem(detail("↳ \(e) effort — costs several times medium", indent: 3))
             }
-            if let line = Self.cacheLine(s, now: now) { menu.addItem(detail(line, indent: 3)) }
+            if let line = cacheLine(s, now: now) { menu.addItem(detail(line, indent: 3)) }
             if s.ctx >= (LimitPolicy.compactPresets.first ?? 250_000) { unguarded = true }
         }
         // A conversation already past where compacting pays, and nothing set
@@ -486,17 +550,26 @@ extension AppDelegate {
         menu.addItem(NSMenuItem.separator())
     }
 
+    /// Claude Code can summarise a big idle chat itself, and often does not:
+    /// that it is allowed to is all that can be known.
+    func mayCompactIdle(_ s: SessionContext) -> Bool {
+        limits.report.idleCompactFrom.map { s.ctx >= $0 } ?? false
+    }
+
     /// Whether a conversation is still cheap to come back to. Clock times, so
     /// the row stays true while the menu is open.
-    static func cacheLine(_ s: SessionContext, now: Double) -> String? {
+    func cacheLine(_ s: SessionContext, now: Double) -> String? {
         guard s.cacheExpiresAt > 0, s.finished || s.waitingOnUser else { return nil }
         let at = LimitFmt.time(s.cacheExpiresAt)
         if s.cacheExpiresAt > now {
             return "↳ cheap to continue until \(at) — then the next message reloads all of it"
+                + LimitFmt.apiPrice(s.reloadUsd)
         }
         // Compacting now would have to load it all first, so that is no
         // longer the advice. What is still free is not coming back at all.
-        return "↳ gone cold at \(at) — the next message reloads all of it. Done with it? Start a new chat"
+        return "↳ gone cold at \(at) — the next message reloads all of it\(LimitFmt.apiPrice(s.reloadUsd))"
+            + (mayCompactIdle(s) ? ", unless Claude Code has a summary ready" : "")
+            + ". Done with it? Start a new chat"
     }
 
     /// What the desktop character should know. Only the one step worth
@@ -599,7 +672,7 @@ extension AppDelegate {
         // wildcard as well as per session, so a chat that starts after this
         // click is covered too.
         var kinds = Set(limits.report.windows.map { $0.key })
-        kinds.formUnion(["weekly", "session", "blocked", "compact", "away"])
+        kinds.formUnion(["weekly", "session", "blocked", "compact", "away", "switch"])
         for kind in kinds { snooze(kind, hours: 4) }
         for s in limits.report.sessions {
             snooze("compact:\(s.id)", hours: 4)

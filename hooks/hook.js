@@ -88,11 +88,17 @@ function update(input, event, sid, file) {
     // the workspace it started in.
     cwds: Array.isArray(prev.cwds) ? prev.cwds : (prev.cwd ? [prev.cwd] : []),
     state: prev.state || 'idle',
+    // Where this chat runs: 'claude-vscode' is the one Pulse can open by link.
+    host: process.env.CLAUDE_CODE_ENTRYPOINT || prev.host || null,
     reason: null,
     tool: prev.tool || null,
     todos: prev.todos || null,
     started_at: prev.started_at || null,
     ended_at: prev.ended_at || null,
+    // The turn was stopped by hand, and nothing has started since.
+    interrupted: prev.interrupted === true,
+    // The last change of model, until the next message makes it history.
+    switched: prev.switched || null,
     waiting_since: null,
     // true only for waits confirmed to need the user (an unanswered dialog,
     // a question tool). A bare PermissionRequest is NOT confirmation — it
@@ -184,7 +190,11 @@ function update(input, event, sid, file) {
         a.todos = { done: todos.filter((t) => t && t.status === 'completed').length, total: todos.length };
       }
     }
-    if (s.state === 'idle' || s.state === 'done') s.state = 'working';
+    // The end of a call that a stop cut short is not new work; a call starting is.
+    if ((s.state === 'idle' || s.state === 'done') && !(s.interrupted && event !== 'PreToolUse')) {
+      s.state = 'working';
+      s.interrupted = false;
+    }
     if (!s.started_at) s.started_at = now;
     // fall through to the shared write path below
   } else switch (event) {
@@ -205,6 +215,8 @@ function update(input, event, sid, file) {
       // Auto-compaction fires SessionStart(source:"compact") mid-turn — keep state.
       if (input.source === 'compact') break;
       s.state = 'idle';
+      s.interrupted = false;
+      s.switched = null;
       s.tool = null;
       s.todos = null;
       s.started_at = null;
@@ -215,6 +227,8 @@ function update(input, event, sid, file) {
 
     case 'UserPromptSubmit':
       s.state = 'working';
+      s.interrupted = false;
+      s.switched = null;
       s.started_at = now;
       s.ended_at = null;
       s.tool = null;
@@ -223,6 +237,7 @@ function update(input, event, sid, file) {
       break;
 
     case 'PreToolUse':
+      s.interrupted = false;
       if (QUESTION_TOOLS.has(input.tool_name)) {
         s.state = 'waiting';
         s.reason = 'question';
@@ -249,7 +264,8 @@ function update(input, event, sid, file) {
     case 'PostToolUse':
     case 'PostToolUseFailure':
     case 'PermissionDenied':
-      s.state = 'working';
+      // A tool cut short by a stop can report its end after the stop itself.
+      if (!s.interrupted) s.state = 'working';
       s.tool = input.tool_name || s.tool;
       if (!s.started_at) s.started_at = now;
       if (AGENT_TOOLS.has(input.tool_name) && input.tool_use_id && s.agents[input.tool_use_id]) {
@@ -274,6 +290,7 @@ function update(input, event, sid, file) {
       // firing many times per minute in acceptEdits mode). The confirmation
       // that a dialog is really sitting unanswered is Notification below.
       s.state = 'waiting';
+      s.interrupted = false;
       s.reason = 'permission';
       s.tool = input.tool_name || s.tool;
       s.waiting_confirmed = prev.state === 'waiting' ? (prev.waiting_confirmed || false) : false;
@@ -305,6 +322,7 @@ function update(input, event, sid, file) {
 
     case 'Stop':
       s.state = 'done';
+      s.interrupted = false;
       s.ended_at = now;
       s.tool = null;
       // Agents that went quiet before the turn ended are finished; background
@@ -314,6 +332,42 @@ function update(input, event, sid, file) {
         if (a.state === 'running' && now - (a.last_seen || a.started_at || 0) > 30000) finishAgent(k);
       }
       break;
+
+    case 'Interrupt':
+      // Stopped by hand. `Stop` does not fire for this, so without it the
+      // session sat on "working" until it was dropped an hour later.
+      // Recorded as idle plus a flag, not as a state of its own: a window
+      // still running an older build shows plain idle, which is also true.
+      if (fromAgent) return;
+      s.state = 'idle';
+      s.interrupted = true;
+      s.ended_at = now;
+      s.tool = null;
+      for (const k of Object.keys(s.agents)) {
+        const a = s.agents[k];
+        if (a.state === 'running' && now - (a.last_seen || a.started_at || 0) > 30000) finishAgent(k);
+      }
+      break;
+
+    case 'PostModelSwitch': {
+      // Each model has its own cache, so the next message loads the whole
+      // conversation again. This fires before that message is sent, which is
+      // the last moment it can be avoided. Never the *Pre* event: a hook there
+      // can hold up or block the switch, and Pulse only watches.
+      if (fromAgent) return;
+      const ctx = Number(input.context_tokens) || 0;
+      const byPerson = input.source !== 'auto' && input.source !== 'resume';
+      const was = s.switched;
+      if (was && was.from === input.to_model) { s.switched = null; break; }   // changed back
+      s.switched = byPerson && input.prompt_cache_warm === true && ctx > 0 && input.from_model !== input.to_model ? {
+        at: now,
+        from: String((was && was.from) || input.from_model || ''),
+        to: String(input.to_model || ''),
+        ctx,
+        usd: Number(input.estimated_cache_write_usd) || 0,
+      } : (was ? Object.assign({}, was, { to: String(input.to_model || ''), usd: Number(input.estimated_cache_write_usd) || 0 }) : null);
+      break;
+    }
 
     case 'StopFailure':
       // Response died (API error, connection lost) — not a clean finish.

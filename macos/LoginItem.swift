@@ -204,7 +204,7 @@ enum LoginItem {
     /// A LaunchAgent starts the executable directly, which bypasses the check
     /// LaunchServices would normally do — so opening the app from Finder while
     /// one is already running would put two icons in the menu bar, two 0.25s
-    /// timers, and two writers on limits-history.json.
+    /// timers, and two writers on limits-history-v4.json.
     ///
     /// A lock rather than a comparison of process ids. Pids wrap at 99999, so
     /// on a long-running Mac the older instance can hold the *higher* pid and

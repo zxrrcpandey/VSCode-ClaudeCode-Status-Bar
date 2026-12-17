@@ -23,6 +23,7 @@ const PROVISIONAL_MS = Infinity;   // provisionalWaitSeconds: 0 (default)
 // --- mirror of extension.js effectiveState (waiting branch) ---
 function effectiveState(s, now) {
   if (s.state === 'done' && now - (s.ended_at || s.updated_at || 0) > 15000) return 'idle';
+  if (s.state === 'idle' && s.interrupted && now - (s.ended_at || 0) <= 15000) return 'stopped';
   if (s.state === 'waiting') {
     const confirmed = ('waiting_confirmed' in s) ? !!s.waiting_confirmed : true;
     const age = now - (s.waiting_since || s.updated_at || 0);
@@ -143,6 +144,100 @@ function check(name, got, want) {
   fire(sid, { hook_event_name: 'Notification', notification_type: 'permission_prompt' });
   fire(sid, { hook_event_name: 'PermissionDenied', tool_name: 'Bash' });
   check('denial clears the wait', effectiveState(read(sid), Date.now()), 'working');
+}
+
+// 9. A turn stopped by hand: Stop never fires for it.
+{
+  const sid = 't9';
+  fire(sid, { hook_event_name: 'UserPromptSubmit' });
+  fire(sid, { hook_event_name: 'PreToolUse', tool_name: 'Bash' });
+  fire(sid, { hook_event_name: 'Interrupt', source: 'user', reason: 'stop' });
+  check('a stopped turn says so at once', effectiveState(read(sid), Date.now()), 'stopped');
+  fire(sid, { hook_event_name: 'PostToolUseFailure', tool_name: 'Bash' });
+  check('  …the cut-off tool reporting in late does not revive it', effectiveState(read(sid), Date.now()), 'stopped');
+  fire(sid, { hook_event_name: 'PostToolUse', tool_name: 'Bash', agent_id: 'ag9', agent_type: 'x' });
+  check('  …nor does a subagent doing the same', effectiveState(read(sid), Date.now()), 'stopped');
+  const s = read(sid); s.ended_at -= 20000; write(sid, s);
+  check('  …then it fades to idle', effectiveState(read(sid), Date.now()), 'idle');
+  fire(sid, { hook_event_name: 'PreToolUse', tool_name: 'Bash' });
+  check('  …and real new work shows as working', effectiveState(read(sid), Date.now()), 'working');
+  fire(sid, { hook_event_name: 'Interrupt', source: 'user', reason: 'stop' });
+  fire(sid, { hook_event_name: 'UserPromptSubmit' });
+  check('  …as does the next message', [effectiveState(read(sid), Date.now()), read(sid).interrupted].join(), 'working,false');
+  fire(sid, { hook_event_name: 'Notification', notification_type: 'permission_prompt' });
+  fire(sid, { hook_event_name: 'Interrupt', source: 'user', reason: 'permission_denied' });
+  check('  …and stopping at a permission prompt clears the bell', effectiveState(read(sid), Date.now()), 'stopped');
+}
+
+// 10. Changing model with a warm cache, before the next message pays for it.
+{
+  const sid = 't10';
+  const sw = (from, to, o) => fire(sid, Object.assign({ hook_event_name: 'PostModelSwitch', from_model: from, to_model: to,
+    source: 'picker', context_tokens: 320000, prompt_cache_warm: true, estimated_cache_write_usd: 2.56 }, o));
+  fire(sid, { hook_event_name: 'UserPromptSubmit' });
+  fire(sid, { hook_event_name: 'Stop' });
+  sw('a', 'b');
+  check('a model change is noted with its size', [read(sid).switched.ctx, read(sid).switched.usd].join(), '320000,2.56');
+  check('  …without disturbing the state', read(sid).state, 'done');
+  sw('b', 'c');
+  check('  …a second change still remembers the model with the cache', read(sid).switched.from + read(sid).switched.to, 'ac');
+  sw('c', 'a');
+  check('  …changing back clears it', read(sid).switched, null);
+  sw('a', 'b', { prompt_cache_warm: false });
+  check('  …a cold chat has nothing to lose', read(sid).switched, null);
+  sw('a', 'b', { source: 'auto' });
+  check('  …a switch Claude Code made itself is not yours to undo', read(sid).switched, null);
+  sw('a', 'b');
+  fire(sid, { hook_event_name: 'UserPromptSubmit' });
+  check('  …and the next message makes it history', read(sid).switched, null);
+}
+
+// 11. The newer hook events are registered only where every install takes them.
+{
+  const install = (versions, cli) => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'pulse-install-'));
+    for (const v of versions) fs.mkdirSync(path.join(home, '.vscode/extensions/anthropic.claude-code-' + v + '-darwin-arm64'), { recursive: true });
+    if (cli) fs.mkdirSync(path.join(home, '.local/share/claude/versions', cli), { recursive: true });
+    fs.mkdirSync(path.join(home, '.claude'), { recursive: true });
+    const mine = { hooks: [{ type: 'command', command: 'echo mine' }] };
+    fs.writeFileSync(path.join(home, '.claude/settings.json'), JSON.stringify({ hooks: { Interrupt: [mine] } }));
+    const script = path.join(REPO, 'scripts/install-hooks.js');
+    const run = () => cp.execFileSync(HOOK_BIN || 'node', HOOK_BIN ? ['run', script] : [script],
+      { env: Object.assign({}, process.env, { HOME: home, PULSE_HOOK_SRC: path.join(REPO, 'hooks/hook.js') }) });
+    run(); run();
+    const h = JSON.parse(fs.readFileSync(path.join(home, '.claude/settings.json'), 'utf8')).hooks;
+    fs.rmSync(home, { recursive: true, force: true });
+    return [h.Interrupt.length, !!h.PostModelSwitch, h.Stop.length].join();
+  };
+  check('new enough → newer events added once, the user’s own kept', install(['2.1.69', '2.1.351']), '2,true,1');
+  check('  …an older CLI that would choke on them holds them back', install(['2.1.351'], '2.1.300'), '1,false,1');
+  check('  …one that already refuses the rest does not', install(['2.1.351'], '2.1.69'), '2,true,1');
+  check('  …and nothing found means nothing risked', install([]), '1,false,1');
+}
+
+// 12. An update adds what is missing and leaves everything else as it was.
+{
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'pulse-update-'));
+  const file = path.join(home, '.claude/settings.json');
+  fs.mkdirSync(path.join(home, '.vscode/extensions/anthropic.claude-code-2.1.351-darwin-arm64'), { recursive: true });
+  fs.mkdirSync(path.join(home, '.claude'), { recursive: true });
+  const script = path.join(REPO, 'scripts/install-hooks.js');
+  const run = (...args) => cp.execFileSync(HOOK_BIN || 'node', (HOOK_BIN ? ['run', script] : [script]).concat(args),
+    { env: Object.assign({}, process.env, { HOME: home, PULSE_HOOK_SRC: path.join(REPO, 'hooks/hook.js'), PULSE_HOOK_COMMAND: '"/x/claude-pulse/pulse-hook"' }) });
+  const backups = () => fs.readdirSync(path.join(home, '.claude')).filter((f) => f.includes('backup')).length;
+  fs.writeFileSync(file, '{"model":"x"}');
+  run('--update');
+  check('an update does not install hooks nobody asked for', fs.readFileSync(file, 'utf8') + backups(), '{"model":"x"}0');
+  const node = 'node "/h/.claude/claude-pulse/hook.js"';
+  fs.writeFileSync(file, JSON.stringify({ model: 'x', hooks: { Stop: [{ hooks: [{ type: 'command', command: node }] }, { hooks: [{ type: 'command', command: 'mine' }] }] } }));
+  run('--update');
+  const h = JSON.parse(fs.readFileSync(file, 'utf8')).hooks;
+  check('  …it adds the missing events with the command already in use', h.Interrupt[0].hooks[0].command, node);
+  check('  …in front of nothing that was there', h.Stop.map((e) => e.hooks[0].command).join(), node + ',mine');
+  const was = fs.readFileSync(file, 'utf8'), n = backups();
+  run('--update');
+  check('  …and a second one writes nothing', fs.readFileSync(file, 'utf8') === was && backups() === n, true);
+  fs.rmSync(home, { recursive: true, force: true });
 }
 
 fs.rmSync(HOME, { recursive: true, force: true });

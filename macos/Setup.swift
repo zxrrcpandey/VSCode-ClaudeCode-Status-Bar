@@ -56,6 +56,16 @@ enum PulseSetup {
         ])
     }
 
+    /// Adds events a newer Pulse listens for to hooks installed by an older
+    /// one — or that Claude Code has since become new enough to accept. Writes
+    /// nothing when nothing is missing, and never installs hooks from scratch.
+    static func updateHooks() {
+        guard hooksInstalled() else { return }
+        _ = run(bundledRunner, ["run", resources.appendingPathComponent("install-hooks.js").path, "--update"], env: [
+            "PULSE_HOOK_SRC": resources.appendingPathComponent("hook.js").path,
+        ])
+    }
+
     // MARK: Claude Code's own status line
 
     static var installedLimitsScript: URL { pulseDir.appendingPathComponent("limits-scan.js") }
@@ -82,7 +92,7 @@ enum PulseSetup {
     ///
     /// It runs a copy pinned at install time, which nothing refreshed — so
     /// after an upgrade two different builds of the same script read and write
-    /// one limits-history.json, several times a second, with the older one
+    /// one limits-history-v4.json, several times a second, with the older one
     /// quietly misreading whatever the newer one added. The extension keeps
     /// hook.js in step for the same reason; this is the other half.
     static func ensureLimitsScript() {

@@ -64,8 +64,8 @@ It runs on Claude Code's own hooks and files. No API calls, no tokens, no accoun
   using them at, when they refill, and a warning on every screen only when this pace would run
   you out first. → [Usage limits](#usage-limits--knowing-before-you-run-out)
 - **Cheaper conversations** — a `/compact` nudge when a chat has grown expensive, a one-click
-  switch for Claude Code's own auto-compact point, and a reminder before an idle chat goes
-  cold. → [Why a long conversation is the expensive part](#why-a-long-conversation-is-the-expensive-part)
+  switch for Claude Code's own auto-compact point, a reminder before an idle chat goes cold,
+  and a word when changing model would reload one. → [Why a long conversation is the expensive part](#why-a-long-conversation-is-the-expensive-part)
 - **A buddy** — thirteen hand-drawn animated characters, or your own image, that pace while
   Claude works, ring when you are needed and celebrate when it is done. Click one and it
   tells you the status. → [The buddy](#the-buddy)
@@ -144,6 +144,7 @@ See [Building and testing](#building-and-testing) for what each step needs.
 | Task progress | `⟳ Claude · 3/7 ▰▰▰▱▱▱▱` | Claude is following its own checklist (real progress) |
 | Needs input | `🔔 Claude · needs input` (yellow) | A permission prompt or question is waiting on you |
 | Done | `✓ Claude · done 2:14` | Claude finished; shows total time, fades to idle |
+| Stopped | `■ Claude · stopped` | You interrupted it; fades to idle |
 | Error | `⚠ Claude · error` (red) | Response died (API error / connection lost); fades to idle |
 
 - **Each VS Code window shows its own sessions** — the ones running inside its workspace
@@ -153,7 +154,8 @@ See [Building and testing](#building-and-testing) for what each step needs.
 - **Any session waiting on you takes priority**, and several busy sessions show as `×N`.
 - **Hover** for a breakdown: every session in the window with its state, task progress and
   current tool, its running subagents, then token counts and plan limits. **Click** to list
-  the sessions and focus a terminal, or reset a stuck state.
+  the sessions by chat name and open one, or reset a stuck state. A chat running in a terminal
+  is not opened a second time in the panel; picking it shows the terminal instead.
 - **It sits at the far-right edge** of the status bar by default, because VS Code hides
   items from the middle of the bar first when a window is narrow.
 - **"Needs input" means needed.** Claude Code fires `PermissionRequest` for auto-approved
@@ -184,7 +186,8 @@ other windows, other editors, or a plain terminal.
   sessions are busy.
 - **Drop-down:** every session with its project, state, current tool and checklist, each
   running subagent (task, type, elapsed, tools), how much of your plan is left and how fast it
-  is going, and token usage for today and the last 7 days. Click a session to open its folder.
+  is going, and token usage for today and the last 7 days. Click a session to open that chat in VS Code, or its folder when the chat is not in a
+  VS Code window.
 - **Notifies you** when a session needs input — the point of a menu bar app is that you can
   be looking somewhere else — and warns you before a usage limit stops you.
 - **Starts with your Mac.** It offers this the first time it is set up, and the menu's
@@ -305,15 +308,17 @@ at all — never a guess wearing the clothes of a measurement.
 ### Why a long conversation is the expensive part
 
 Everything in a conversation is re-read on every single turn. Measured on one real machine
-over seven days: 1.70 **billion** cache-read tokens against 7.3 million of output — 88% of
-the spend was carrying context, not producing work. The median turn re-read 374k tokens, and
+over seven days: 1.70 **billion** cache-read tokens against 7.3 million of output. How much of
+the cost that is depends on the model, because they do not price a cached read alike: a tenth
+of an input token on Opus 5 and older, a twentieth on Opus 5.5, a fortieth on Fable 5.2. Over
+30 days on the same machine it came to 43% of the spend on Opus 5.5 and 20% on Fable 5.2. The median turn re-read 374k tokens, and
 sessions rode to ~977k before auto-compact caught them.
 
 So Pulse measures each live session's context from the transcript, works out how much of a
 turn goes on re-reading it, and says so once it passes `contextWarnTokens` (300k by default)
 with more than half of each reply going on context. `/compact` keeps a summary and drops the
 rest; the next replies cost a fraction. Two other levers show up in the same place: the model
-(Opus costs multiples of Sonnet for the same tokens) and the effort level (Claude Code's own
+(Opus 5.5 costs twice Sonnet 5.5 for the same tokens) and the effort level (Claude Code's own
 catalog warns that Max "can consume 3.5× or more usage than Medium").
 
 ### Making Claude Code compact by itself
@@ -328,7 +333,8 @@ Claude Code has a setting that moves that point, `autoCompactWindow`, and
 Automatically* in VS Code) sets it for you:
 
 - **At 250k — recommended.** Replaying a real week of transcripts with it, the main
-  conversations cost 46% less for the same work, and the whole week 26% less. It compacts about
+  conversations cost 46% less for the same work, and the whole week 26% less. (Replayed again
+  in December 2026 at the prices of the day, over 105 conversations: 49%, and 37% for 400k.) It compacts about
   twice as often, so Claude forgets detail sooner and may re-read a file now and then.
 - **At 400k** — compacts less often, saves less (37% and 20% on the same week).
 - **Claude Code's default** — puts it back.
@@ -355,16 +361,20 @@ when they are next started. For scripted installs: `ClaudePulse --autocompact 25
 Claude keeps a conversation ready to be re-read cheaply for a while after each reply — an hour
 on a plan; the transcript records which, so Pulse reads it rather than assuming. Come back
 after that and your next message has to write the whole conversation into the cache again
-instead of re-reading it. A cached read is priced at a tenth of an input token and a cache
-write at 1.25 to 2 times one, so that single message costs well over ten times what the one
-before it did. Measured over the same week, 29 returns to a conversation left for more than
-an hour cost **11% of the week** between them, each one as much as eleven ordinary replies —
-and that is counting the write at the lower price.
+instead of re-reading it. On the hour-long cache a write costs twice an input token and a
+cached read a tenth to a fortieth of one, depending on the model, so reloading the conversation
+costs 20 to 80 times what re-reading it did.
+
+Claude Code can summarise a large idle chat by itself, so that coming back is cheap. Do not
+count on it: over 45 days on the machine this was built on, 163 of 231 returns to a chat of
+200k tokens or more after an hour's pause still reloaded all of it, and 62 found such a summary
+ready. The reminder says so where it applies.
 
 The only cheap moment to avoid it is before you leave, so that is when Pulse speaks. About
 fifteen minutes before a large, idle conversation goes cold, a banner says *"Stepping away?
 Compact before 3:42 PM"* — with the size, what the reload will cost next to that chat's recent
-replies, and a button that copies `/compact`. It is deliberately narrow:
+replies, and a button that opens the chat with `/compact` typed and not sent (or copies it, when
+the chat is not in a VS Code window). It is deliberately narrow:
 
 - Only when the next move is yours: the turn has finished, or Claude is waiting on an answer
   (then the advice is to answer in time). A session still working is left alone.
@@ -376,7 +386,22 @@ replies, and a button that copies `/compact`. It is deliberately narrow:
 
 After a conversation has gone cold the advice changes, because compacting it would have to
 load it first. The menu and the tooltip then say so — *"gone cold at 3:42 PM — the next
-message reloads all of it. Done with it? Start a new chat."*
+message reloads all of it. Done with it? Start a new chat."* — with what that reload would
+cost at API prices. On a plan you are not billed it; it is there to compare.
+
+### Before a change of model reloads a chat
+
+Each model keeps its own cache. Change model in a large chat and the next message loads the
+whole conversation again, however recent the last reply was. When you do that to a chat of 200k
+tokens or more that was still cheap to continue, Pulse says how much will be loaded and about
+what it would cost at API prices. Nothing has been spent at that point: switch back before you
+send anything and it stays that way. *Usage Warnings › Tell me when changing model reloads a
+chat*, or `claudePulse.modelSwitchReminder`, turns it off.
+
+This and the *stopped* state need hook events that older versions of Claude Code do not know,
+and those versions throw away **all** of `settings.json` over one unknown name. So Pulse
+registers the two only when every Claude Code it finds on the machine is 2.1.332 or newer, and
+the Mac app looks again each time it starts.
 
 ## The buddy
 
@@ -484,7 +509,7 @@ draws on the desktop is made for more than one screen.
 ## How it works
 
 ```
-Claude Code ──12 hook events──▶ hook.js ──▶ ~/.claude/claude-pulse/state/<session>.json ──┐
+Claude Code ───hook events────▶ hook.js ──▶ ~/.claude/claude-pulse/state/<session>.json ──┐
 Claude Code transcripts (~/.claude/projects/**/*.jsonl) ──▶ usage-scan.js  (tokens) ──────┤
 Claude Code's cached usage (~/.claude.json) ──────────▶ limits-scan.js (limits, pace) ────┤
                                                                                           │
@@ -502,7 +527,8 @@ Claude Code's cached usage (~/.claude.json) ──────────▶ li
 1. Hook entries in `~/.claude/settings.json` run `~/.claude/claude-pulse/hook.js` on Claude
    Code's lifecycle events: `SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`,
    `PostToolUseFailure`, `PermissionRequest`, `Notification`, `Stop`, `StopFailure`,
-   `SubagentStart`, `SubagentStop` and `SessionEnd`. Under the Mac app the command is
+   `SubagentStart`, `SubagentStop` and `SessionEnd`, and where every installed Claude Code knows
+   them, `Interrupt` and `PostModelSwitch`. Under the Mac app the command is
    `pulse-hook` instead of `node`; the script is the same.
 2. The script writes `~/.claude/claude-pulse/state/<session_id>.json` — current state, tool,
    todo progress, subagents, timestamps. One file per session, so multiple sessions work, and
@@ -511,7 +537,7 @@ Claude Code's cached usage (~/.claude.json) ──────────▶ li
    same files. Neither needs the other.
 4. Token usage and plan limits come from separate scans run in a background process —
    `usage-scan.js` over the transcripts, `limits-scan.js` over the cached usage reading and a
-   small per-minute ledger in `~/.claude/claude-pulse/limits-history.json`. The extension and
+   small per-minute ledger in `~/.claude/claude-pulse/limits-history-v4.json`. The extension and
    the app run the same two scripts, so they always agree.
 5. The buddy is one web page, `buddy.html`. VS Code hosts it in a webview panel; the macOS app
    hosts it in a `WKWebView` per screen and gives it the same small messaging API. Both send it
@@ -522,7 +548,7 @@ Claude Code's cached usage (~/.claude.json) ──────────▶ li
 | Part | Built with |
 |---|---|
 | VS Code extension | Plain JavaScript, VS Code API 1.74+, **no npm dependencies**. A status bar item, a `WebviewView` panel for the buddy, and a file-system watcher on the state folder. The scans run in a child process on VS Code's own runtime (`ELECTRON_RUN_AS_NODE`), so the editor does not wait on them and needs no Node.js of its own. |
-| Hooks | `hooks/hook.js`, a Node-style script Claude Code runs on 12 lifecycle events. Writes one JSON file per session, atomically, under a lock file. |
+| Hooks | `hooks/hook.js`, a Node-style script Claude Code runs on its lifecycle events. Writes one JSON file per session, atomically, under a lock file. |
 | macOS app | **Swift** with AppKit, no Xcode project and no dependencies. `NSStatusItem` for the menu bar, `UserNotifications`, `ServiceManagement` (`SMAppService`) with a LaunchAgent fallback for starting at login, **WebKit** (`WKWebView` in non-activating `NSPanel`s) for the desktop buddy, and plain AppKit for the warning banners, so a killed web process can never blank a warning. |
 | `pulse-hook` | A small runner on **JavaScriptCore**, which ships with every Mac. It provides the slice of Node's `fs`, `path`, `os`, `process` and `console` the scripts use, so the very same hook, installer and scanner scripts run on a Mac with no Node.js. |
 | Buddy | One self-contained `buddy.html`: thirteen hand-drawn **SVG** characters animated with `requestAnimationFrame` and CSS transforms. Each moving part is its own composited layer, so the GPU moves pictures painted once rather than redrawing the drawing every frame. A strict content security policy with a per-load nonce; custom images are inlined as `data:` URIs. |
@@ -549,6 +575,7 @@ scripts/
 macos/
   ClaudePulse.swift     the menu bar app
   DesktopBuddy.swift    one transparent panel per screen, hosting buddy.html
+  ChatOpener.swift      brings a chat's VS Code window forward and opens the chat in it
   AlertBanner.swift     the warning card, one per screen
   LimitAlerts.swift     when to warn, and what to say
   Limits.swift          runs limits-scan.js; the warning thresholds
@@ -609,6 +636,7 @@ quit an installed copy before testing a fresh build.
 | `claudePulse.contextWarnTokens` | 300000 | Flag a conversation once it carries this much context |
 | `claudePulse.awayReminder` | on | Say so about fifteen minutes before a large, idle conversation stops being cheap to come back to |
 | `claudePulse.awayWarnTokens` | 200000 | How large it has to be for that |
+| `claudePulse.modelSwitchReminder` | on | Say so when changing model in a chat that size would reload all of it |
 | `claudePulse.keepUsageFresh` | on | Have Claude Code fetch a new usage reading once the one it holds has aged out; costs no tokens |
 | `claudePulse.buddyCharacter` | `critter` | `critter` (red panda), `robot`, `cat`, `pup`, `turtle` (tortoise), `snail`, `bee`, `dragon`, `ghost`, `penguin`, `fox`, `frog`, `owl` |
 | `claudePulse.buddyImage` | empty | Path to your own image (PNG, JPG, WebP, SVG, animated GIF) |
@@ -644,6 +672,7 @@ are read from the app's own domain and set with
 | `limitAlerts` | true | `false`: no banners |
 | `contextNudge` | true | `false`: no `/compact` nudge |
 | `awayNudge` | true | `false`: no idle-chat reminder |
+| `switchNudge` | true | `false`: no word about a change of model reloading a chat |
 | `usageAutoCheck` | true | `false`: never ask Claude Code for a reading |
 | `notifyOnInput` | true | Notify when a session needs input |
 | `doneFadeSeconds` | 15 | How long ✓ stays |

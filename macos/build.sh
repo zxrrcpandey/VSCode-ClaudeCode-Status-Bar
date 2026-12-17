@@ -42,7 +42,7 @@ universal() {   # universal <output> <sources...>
 }
 
 universal "$APP/Contents/MacOS/ClaudePulse" ClaudePulse.swift DesktopBuddy.swift Setup.swift \
-  Limits.swift AlertBanner.swift LimitAlerts.swift LoginItem.swift
+  Limits.swift AlertBanner.swift LimitAlerts.swift LoginItem.swift ChatOpener.swift
 # pulse-hook runs the hook, installers and usage scanner on JavaScriptCore, so
 # the Mac this is installed on does not need Node.js.
 universal "$APP/Contents/MacOS/pulse-hook" PulseHook.swift

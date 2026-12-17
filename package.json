@@ -2,7 +2,7 @@
   "name": "claude-pulse",
   "displayName": "Claude Pulse",
   "description": "Status bar indicator for Claude Code: working, task progress, needs input, done. 100% local — no API calls.",
-  "version": "0.19.0",
+  "version": "0.20.0",
   "publisher": "warroom",
   "license": "MIT",
   "icon": "media/icon.png",
@@ -186,13 +186,18 @@
         "claudePulse.awayReminder": {
           "type": "boolean",
           "default": true,
-          "description": "Remind you about fifteen minutes before a large, idle conversation stops being cheap to come back to. Claude keeps a conversation ready for an hour after each reply; after that the next message reloads all of it at full price, and /compact beforehand is the only cheap way round it."
+          "description": "Remind you about fifteen minutes before a large, idle conversation stops being cheap to come back to. Claude keeps a conversation ready for an hour after each reply; after that the next message reloads all of it. Claude Code can summarise an idle chat by itself but does not always, and /compact beforehand is the sure way round it."
         },
         "claudePulse.awayWarnTokens": {
           "type": "number",
           "default": 200000,
           "minimum": 20000,
-          "description": "How large a conversation has to be before that reminder is worth giving. One reload costs the whole conversation at full price — over ten times an ordinary reply — so this is lower than contextWarnTokens."
+          "description": "How large a conversation has to be before that reminder is worth giving. One reload writes the whole conversation back, at 20 to 80 times what an ordinary reply pays to re-read it on the hour-long cache, so this is lower than contextWarnTokens."
+        },
+        "claudePulse.modelSwitchReminder": {
+          "type": "boolean",
+          "default": true,
+          "description": "Say so when you change model in a large conversation that is still cheap to continue on the old one: the new model has to load all of it again. Said before the next message is sent, while switching back still costs nothing. Uses awayWarnTokens as its size. Needs Claude Code 2.1.332 or newer."
         },
         "claudePulse.keepUsageFresh": {
           "type": "boolean",

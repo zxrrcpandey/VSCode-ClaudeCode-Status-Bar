@@ -98,12 +98,15 @@ struct SessionContext {
     var repliedAt: Double = 0
     /// When this conversation stops being cheap to come back to: the server
     /// keeps it ready for a while after each reply, and past this the next
-    /// message reloads all of it at full price. 0 = the transcript does not
+    /// message reloads all of it. 0 = the transcript does not
     /// say how long, so nothing is claimed.
     var cacheExpiresAt: Double = 0
     /// How many ordinary replies that reload costs here. nil until there are
     /// enough recent replies to say what ordinary is.
     var reloadTimes: Double? = nil
+    /// The same reload in dollars at list prices. Nobody on a plan is billed
+    /// that, so it is never shown without saying whose prices they are.
+    var reloadUsd: Double? = nil
     /// A question or a permission prompt that a person really has to answer —
     /// not one Claude Code approved by itself a moment later.
     var waitingOnUser = false
@@ -163,6 +166,10 @@ struct LimitReport {
     var creditsEnabled = false
     var sessions: [SessionContext] = []
     var autoCompact = AutoCompactState()
+    /// The size from which Claude Code may summarise an idle chat by itself;
+    /// nil when that is switched off. Allowed is all that can be known: on the
+    /// machine this was written on it did so about one time in four.
+    var idleCompactFrom: Int?
     /// The reading has aged out and something has been spent since: worth
     /// having Claude Code fetch a new one.
     var checkDue = false
@@ -313,6 +320,7 @@ final class LimitReader {
                 repliedAt: (v["at"] as? Double) ?? 0,
                 cacheExpiresAt: (v["cacheExpiresAt"] as? Double) ?? 0,
                 reloadTimes: v["reloadTimes"] as? Double,
+                reloadUsd: v["reloadUsd"] as? Double,
                 waitingOnUser: (v["waitingConfirmed"] as? Bool) ?? false,
                 title: v["title"] as? String))
         }
@@ -327,6 +335,9 @@ final class LimitReader {
             r.autoCompact.models.sort { $0.name < $1.name }
             r.autoCompact.env = a["env"] as? String
             r.autoCompact.off = (a["off"] as? Bool) ?? false
+        }
+        if let i = obj["idleCompact"] as? [String: Any], (i["on"] as? Bool) == true {
+            r.idleCompactFrom = (i["minTokens"] as? Double).map { Int($0) }
         }
         if let c = obj["check"] as? [String: Any] {
             r.checkDue = (c["due"] as? Bool) ?? false
@@ -353,8 +364,8 @@ struct LimitPolicy {
     var contextShareMin = 0.55
     /// Context size at which coming back to a conversation that has gone cold
     /// costs enough to be worth a word beforehand. Lower than `contextWarn`:
-    /// one reload is the whole context at full price, where an ordinary reply
-    /// re-reads it for a tenth.
+    /// one reload writes the whole context back, at 20 to 80 times what an
+    /// ordinary reply pays to re-read it.
     var awayWarn = 200_000
     /// How long before that to say so: long enough to act on, short enough
     /// that most pauses never reach it.
@@ -362,6 +373,7 @@ struct LimitPolicy {
     var alertsEnabled = true
     var contextNudge = true
     var awayNudge = true
+    var switchNudge = true
     /// Have Claude Code fetch a new usage reading when the one it holds has
     /// aged out. Every warning above is only as good as that reading.
     var autoCheck = true
@@ -397,6 +409,7 @@ struct LimitPolicy {
         if d.object(forKey: "limitAlerts") != nil { p.alertsEnabled = d.bool(forKey: "limitAlerts") }
         if d.object(forKey: "contextNudge") != nil { p.contextNudge = d.bool(forKey: "contextNudge") }
         if d.object(forKey: "awayNudge") != nil { p.awayNudge = d.bool(forKey: "awayNudge") }
+        if d.object(forKey: "switchNudge") != nil { p.switchNudge = d.bool(forKey: "switchNudge") }
         if d.object(forKey: "usageAutoCheck") != nil { p.autoCheck = d.bool(forKey: "usageAutoCheck") }
         return p
     }
@@ -503,6 +516,11 @@ struct LimitPolicy {
 // MARK: - Words
 
 enum LimitFmt {
+    /// " (about $2.21 at API prices)", or nothing where it is too small to matter.
+    static func apiPrice(_ usd: Double?) -> String {
+        guard let usd, usd >= 0.1 else { return "" }
+        return String(format: " (about $%.2f at API prices)", usd)
+    }
     /// "2d 4h", "3h 20m", "8m" — how long until a window frees up.
     static func until(_ msAt: Double, now: Double = Date().timeIntervalSince1970 * 1000) -> String {
         let s = Int(max(0, (msAt - now) / 1000))

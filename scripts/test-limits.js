@@ -180,8 +180,10 @@ console.log('\nlimits-scan.js\n');
   // output weighs five times a cached read, so the same conversation at the
   // same size reads as 97% after "yes, that's right" and 43% after a long
   // patch. One turn cannot support a sentence about every turn.
-  const cost = (inp, cw, cr, out) => out * 5 + inp + cw * 1.25 + cr * 0.1;
-  const wantShare = (50000 + 196000) * 0.1
+  // Opus 5.5: a cached read is a twentieth of an input token, and a write with
+  // no lifetime on record is priced as the short one.
+  const cost = (inp, cw, cr, out) => out * 5 + inp + cw * 1.25 + cr * 0.05;
+  const wantShare = (50000 + 196000) * 0.05
     / (cost(2, 1000, 50000, 500) + cost(2, 4000, 196000, 1000));
   ok('  …context share is averaged over the recent turns',
     Math.abs(s.turn.contextShare - wantShare) < 1e-9,
@@ -252,7 +254,7 @@ console.log('\nlimits-scan.js\n');
     message: { id: 'msg_same', model: 'claude-opus-5-5', usage: u } };
   writeSession(home, 'aaaaaaaa-0000-0000-0000-000000000005', '/Users/x/dedup', [dup, dup, dup]);
   const spent = scan(home).spend.lastHourUnits;
-  const one = 1.7 * (2000 * 5 + 2 + 1000 * 1.25 + 100000 * 0.1);
+  const one = 2 * (2000 * 5 + 2 + 1000 * 1.25 + 100000 * 0.05);
   ok('a repeated message id is counted once, not three times',
     Math.abs(spent - one) < 1, Math.round(spent) + ' vs ' + Math.round(one) + ' for one turn');
 }
@@ -262,8 +264,8 @@ console.log('\nlimits-scan.js\n');
  * whole time. `priors` stands in for the earlier pairs a real machine collects
  * over days — the median needs three before anything is claimed. */
 function seedHistory(home, { from, seen, buckets, anchors, factors, gapAt, v }) {
-  fs.writeFileSync(path.join(home, '.claude', 'claude-pulse', 'limits-history.json'), JSON.stringify({
-    v: v || 3, from, seen, buckets, files: {}, factors: factors || {}, anchors, gapAt,
+  fs.writeFileSync(path.join(home, '.claude', 'claude-pulse', 'limits-history-v4.json'), JSON.stringify({
+    v: v || 4, from, seen, buckets, files: {}, factors: factors || {}, anchors, gapAt,
   }));
 }
 
@@ -352,7 +354,7 @@ function bucket(units, cls) {
   const weekly = scan(home).windows.find((w) => w.key === 'weekly');
   check('a step with almost no local spend behind it is not a measurement', weekly.burn.calibrated, false);
   check('  …so no figure is carried forward from it', weekly.burn.live, null);
-  const hist = JSON.parse(fs.readFileSync(path.join(home, '.claude', 'claude-pulse', 'limits-history.json'), 'utf8'));
+  const hist = JSON.parse(fs.readFileSync(path.join(home, '.claude', 'claude-pulse', 'limits-history-v4.json'), 'utf8'));
   check('  …and nothing is remembered to poison the median later',
     (hist.factors.weekly || []).length, 0);
 }
@@ -377,7 +379,7 @@ function bucket(units, cls) {
     anchors: [{ t: t0, w: { weekly: { p: 10, r: resets.weekly } } }],
   });
   scan(home);
-  const hist = JSON.parse(fs.readFileSync(path.join(home, '.claude', 'claude-pulse', 'limits-history.json'), 'utf8'));
+  const hist = JSON.parse(fs.readFileSync(path.join(home, '.claude', 'claude-pulse', 'limits-history-v4.json'), 'utf8'));
   check('an interval with skipped bytes teaches nothing', hist.factors.weekly.length, 2);
 }
 
@@ -427,7 +429,7 @@ function bucket(units, cls) {
   check('an impossible projection is withheld rather than shown as 200%', weekly.burn.live, null);
   check('  …and flagged as what it is', weekly.burn.implausible, true);
   check('  …and not dressed up as calibrated', weekly.burn.calibrated, false);
-  const hist = JSON.parse(fs.readFileSync(path.join(home, '.claude', 'claude-pulse', 'limits-history.json'), 'utf8'));
+  const hist = JSON.parse(fs.readFileSync(path.join(home, '.claude', 'claude-pulse', 'limits-history-v4.json'), 'utf8'));
   ok('  …and the factor behind it is thrown away so it can relearn',
     !hist.factors.weekly, JSON.stringify(hist.factors));
 }
@@ -452,7 +454,7 @@ function bucket(units, cls) {
     from: t0 - MIN, seen: now - MIN, buckets,
     anchors: [{ t: t0, w: { weekly_fable: { p: 4, r: resets.weekly } } }],
   });
-  const hist = () => JSON.parse(fs.readFileSync(path.join(home, '.claude', 'claude-pulse', 'limits-history.json'), 'utf8'));
+  const hist = () => JSON.parse(fs.readFileSync(path.join(home, '.claude', 'claude-pulse', 'limits-history-v4.json'), 'utf8'));
   scan(home);
   const f = (hist().factors.weekly_fable || [])[0];
   // 8 points of Fable movement against the 60000 Fable units, not the 240000
@@ -599,7 +601,7 @@ function bucket(units, cls) {
   const home = newHome();
   const now = Date.now();
   writeConfig(home, LIMITS_UTIL(7, 7, { session: now + 3600000, weekly: now + 86400000 }), now - MIN);
-  fs.writeFileSync(path.join(home, '.claude', 'claude-pulse', 'limits-history.json'), '{not json at all');
+  fs.writeFileSync(path.join(home, '.claude', 'claude-pulse', 'limits-history-v4.json'), '{not json at all');
   const r = scan(home);
   check('a corrupt history file is replaced, not fatal', r.windows.length, 3);
 }
@@ -644,13 +646,15 @@ const FRESH = (now) => LIMITS_UTIL(5, 5, { session: now + 3600000, weekly: now +
   check('an idle conversation goes cold an hour after its newest reply', s.cacheExpiresAt, last + 60 * MIN);
   check('  …measured from the main conversation, not a subagent still running', s.at, last);
   check('  …and the session is known to be finished', [s.state, s.waitingConfirmed], ['done', false]);
-  // What a cold return costs: the whole context written back at 1.25, next to
-  // the average of the recent replies that re-read it at 0.1.
-  const cost = (inp, cw, cr, out) => out * 5 + inp + cw * 1.25 + cr * 0.1;
+  // What a cold return costs: the whole context written back at twice an input
+  // token for the hour-long cache, next to the recent replies that re-read it
+  // at a twentieth of one.
+  const cost = (inp, cw, cr, out) => out * 5 + inp + cw * 2 + cr * 0.05;
   const typical = (cost(2, 2000, 396000, 800) + cost(2, 2000, 398000, 800) + cost(2, 2000, 400000, 800)) / 3;
-  const want = (402002 * 1.25) / typical;
+  const want = (402002 * 2) / typical;
   ok('  …a reload is priced against the recent replies', Math.abs(s.reloadTimes - want) < 1e-9,
     s.reloadTimes.toFixed(2) + '× an ordinary reply');
+  ok('  …and in dollars at list prices', Math.abs(s.reloadUsd - 402002 * 2 * 4 / 1e6) < 1e-9, s.reloadUsd);
 }
 
 {
@@ -728,6 +732,51 @@ const FRESH = (now) => LIMITS_UTIL(5, 5, { session: now + 3600000, weekly: now +
   const r = scan(home);
   check('a prompt a person really has to answer is told apart', r.sessions[asked].waitingConfirmed, true);
   check('  …from a permission request Claude Code approves by itself', r.sessions[auto].waitingConfirmed, false);
+}
+
+// ------------------------------------------------------------- what it costs
+
+{
+  // Where every price in Pulse comes from. Newer names must not fall through
+  // to an older model's row, nor a dated id be read as a version.
+  const { rateFor, turnUnits } = require(SCAN);
+  const row = (m, prompt) => { const q = rateFor(m, prompt || 1000); return [q.price, q.read]; };
+  const want = {
+    'claude-fable-5-2': [8, 0.025], 'claude-fable-5-1': [10, 0.025], 'claude-fable-5': [10, 0.1],
+    'claude-fable-5-20260601': [10, 0.1], 'claude-opus-5-5': [4, 0.05], 'claude-opus-5': [5, 0.1],
+    'claude-opus-4-8': [5, 0.1], 'claude-sonnet-5-5': [2, 0.05], 'claude-sonnet-5': [2, 0.1],
+    'claude-sonnet-4-6': [3, 0.1], 'claude-haiku-5-5': [0.1, 0.1], 'claude-haiku-4-5-20251001': [1, 0.1],
+    'claude-fable-9': [8, 0.025], 'claude-opus-9': [4, 0.05],
+  };
+  const got = {};
+  for (const m of Object.keys(want)) got[m] = row(m);
+  check('each model is priced by its own row', got, want);
+  check('  …and Haiku 5.5 costs five times more past 100k tokens', row('claude-haiku-5-5', 150000), [0.5, 0.1]);
+  // One Fable 5.2 reply in a 300k chat, checked against the price list by hand:
+  // 300k read at $0.20, 2k written for an hour at $16, 1k out at $40.
+  const usd = turnUnits(cached(usage(0, 2000, 300000, 1000), 2000, 0), 'claude-fable-5-2') * 2 / 1e6;
+  ok('  …and a whole reply adds up to its price', Math.abs(usd - (0.06 + 0.032 + 0.04)) < 1e-9, '$' + usd.toFixed(4));
+}
+
+{
+  const home = newHome();
+  check('Claude Code may compact an idle chat unless told not to', scan(home).idleCompact, { on: true, minTokens: 200000 });
+  writeSettings(home, { idleCompaction: false });
+  check('  …switched off by name', scan(home).idleCompact.on, false);
+  writeSettings(home, { autoCompactEnabled: false });
+  check('  …or along with all automatic compacting', scan(home).idleCompact.on, false);
+  writeSettings(home, { env: { CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS: '120000' } });
+  check('  …and the size it starts at can be moved', scan(home).idleCompact, { on: true, minTokens: 120000 });
+}
+
+{
+  // An older build's history is in other units. It is left alone, not read.
+  const home = newHome();
+  const old = path.join(home, '.claude', 'claude-pulse', 'limits-history.json');
+  fs.writeFileSync(old, '{"v":3,"buckets":{},"factors":{"weekly":[]}}');
+  scan(home);
+  check('the old history file is neither read nor rewritten', fs.readFileSync(old, 'utf8'),
+    '{"v":3,"buckets":{},"factors":{"weekly":[]}}');
 }
 
 // --------------------------------------- Claude Code's own auto-compact point
